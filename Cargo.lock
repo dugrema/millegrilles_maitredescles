@@ -2688,8 +2688,8 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "millegrilles_common_rust"
-version = "2026.7.14"
-source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?tag=2026.7-release#ce88e391fa72e0d70f7058aa9cd15d593c571212"
+version = "2026.8.15"
+source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?branch=master#ddb5438a083c36623ec42a7fcdc42ea8205a4f59"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2758,7 +2758,7 @@ dependencies = [
 
 [[package]]
 name = "millegrilles_maitredescles"
-version = "2026.7.31"
+version = "2026.8.1"
 dependencies = [
  "clap",
  "clap_derive",
