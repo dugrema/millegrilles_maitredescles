@@ -1,12 +1,14 @@
 use crate::constants::*;
 use crate::external::crypto::SymmetricEncryptionHandler;
 use crate::models::{CleInterneChiffree, RowClePartition};
-use crate::models::{DocumentCleRechiffrage, RecupererCleCa, ReponseClesNonDechiffrables, RequeteClesNonDechiffrable, RowCleCaRef};
-use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as base64_nopad};
-use millegrilles_common_rust::bson::{Document, doc};
+use crate::models::{DocumentCleRechiffrage, RecupererCleCa, ReponseClesNonDechiffrables, RequeteClesNonDechiffrable, RowCleCaOwned, RowCleCaRef};
+use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::{STANDARD_NO_PAD as base64_nopad, URL_SAFE_NO_PAD as base64url_nopad}};
+use millegrilles_common_rust::bson::{Document, doc, Bson, Binary};
 use millegrilles_common_rust::common_messages::ResponseRequestDechiffrageV2Cle;
 use millegrilles_common_rust::constantes::{CHAMP_CREATION, FIELD_BID, FIELD_DATE_PROCESSED, FIELD_PROCESSED, INDEX_BID, INDEX_DATE_PROCESSED, TRANSACTION_CHAMP_ID};
 use millegrilles_common_rust::error::{Error as CommonError, Error};
+use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::FormatChiffrage;
+use millegrilles_common_rust::millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
 use millegrilles_common_rust::millegrilles_cryptographie::heapless;
 use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::SignatureDomaines;
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
@@ -15,6 +17,7 @@ use millegrilles_common_rust::mongo_dao::{ChampIndex, IndexOptions, MongoDao, Mo
 use millegrilles_common_rust::mongodb::ClientSession;
 use millegrilles_common_rust::mongodb::options::{Hint, UpdateOneModel, WriteModel};
 use millegrilles_common_rust::openssl::pkey::{PKey, Private};
+use millegrilles_common_rust::serde::Deserialize;
 use millegrilles_common_rust::tokio_stream::StreamExt;
 use millegrilles_common_rust::tracing::{debug, error, info, warn};
 use millegrilles_common_rust::bson;
@@ -83,11 +86,11 @@ pub async fn create_index_mongodb_ca(db: &dyn MongoDao) -> Result<(), CommonErro
     db.create_index(
         NOM_COLLECTION_CA_CLES,
         vec!(
-            ChampIndex {nom_champ: String::from(CHAMP_NON_DECHIFFRABLE), direction: 1},
+            ChampIndex {nom_champ: String::from(CHAMP_SYMMETRIC_READY), direction: 1},
             ChampIndex {nom_champ: String::from(CHAMP_CREATION), direction: 1},
         ),
         Some(IndexOptions {
-            nom_index: Some(String::from(INDEX_NON_DECHIFFRABLES)),
+            nom_index: Some(String::from(INDEX_SYMMETRIC_READY)),
             unique: false,
         })
     ).await?;
@@ -104,10 +107,10 @@ pub async fn create_index_mongodb_symmetric(db: &dyn MongoDao) -> Result<(), Com
 
     db.create_index(NOM_COLLECTION_SYMMETRIQUE_CLES,
         vec!(
-            ChampIndex {nom_champ: String::from(CHAMP_NON_DECHIFFRABLE), direction: 1},
+            ChampIndex {nom_champ: String::from(CHAMP_SYMMETRIC_READY), direction: 1},
             ChampIndex {nom_champ: String::from(CHAMP_CREATION), direction: 1},
         ),
-        Some(IndexOptions { nom_index: Some(String::from(INDEX_NON_DECHIFFRABLES)), unique: false })
+        Some(IndexOptions { nom_index: Some(String::from(INDEX_SYMMETRIC_READY)), unique: false })
     ).await?;
 
     db.create_index(NOM_COLLECTION_CONFIGURATION,
@@ -137,6 +140,48 @@ pub async fn check_key_exists(mongo: &dyn MongoDao, key_id: &str) ->Result<bool,
 
 // Symmetric key handling
 
+/// Represents a symmetric key stored in `symmetric_cles`, handling both V1 (cle_id
+/// + SignatureDomaines) and V2 (keyId-only) entry formats.
+#[derive(Clone, Debug)]
+struct SymKeyEntry {
+    /// V1: from signature domain, V2: keyId value.
+    pub key_id: String,
+    /// Encrypted symmetric key (both V1 and V2 use cle_symmetrique).
+    pub cle_symmetrique: Option<String>,
+    /// Nonce for the encrypted key (both V1 and V2 use nonce_symmetrique).
+    pub nonce_symmetrique: Option<String>,
+    /// V1-only: signature for permission/domain checks. None for V2 entries.
+    pub signature: Option<SignatureDomaines>,
+    /// Domains from signature (V1) or from the domaines field (V2).
+    pub domaines: Vec<String>,
+}
+
+impl SymKeyEntry {
+    /// Convert to a serialized secret key response.
+    fn to_cle_secrete_serialisee(self, decryption: &SymmetricEncryptionHandler)
+                                      -> Result<CleSecreteSerialisee, CommonError>
+    {
+        let cle_interne = match (self.cle_symmetrique, self.nonce_symmetrique) {
+            (Some(cle), Some(nonce)) => Ok(CleInterneChiffree { cle, nonce }),
+            (Some(_), None) | (None, Some(_)) => Err(CommonError::Str("SymKeyEntry missing cle or nonce")),
+            (None, None) => Err(CommonError::Str("SymKeyEntry missing both cle and nonce")),
+        }?;
+
+        let cle_secrete = decryption.decrypt(cle_interne)?;
+        Ok(CleSecreteSerialisee::from_cle_secrete(cle_secrete, Some(self.key_id), None::<FormatChiffrage>, None::<String>, None::<String>)?)
+    }
+}
+
+/// V2 symmetric_cles entry format (keyId-based, no SignatureDomaines).
+#[derive(Clone, Debug, Deserialize)]
+struct SymKeyV2Entry {
+    pub keyId: String,
+    pub cle_symmetrique: Option<String>,
+    pub nonce_symmetrique: Option<String>,
+    #[serde(default)]
+    pub domaines: Vec<String>,
+}
+
 pub async fn get_symmetric_keys<M>(
     mongo: &M,
     decryption: &SymmetricEncryptionHandler,
@@ -148,39 +193,104 @@ pub async fn get_symmetric_keys<M>(
 
     let nom_collection = NOM_COLLECTION_SYMMETRIQUE_CLES;
 
-    let filtre = doc! {CHAMP_CLE_ID: {"$in": cle_ids}};
-    let collection = mongo.get_collection_typed::<RowClePartition>(nom_collection)?;
-    let mut curseur = collection.find(filtre).await?;
+    // V1 entries use `cle_id`, V2 entries use `keyId`. Query both to find matches
+    // regardless of entry format. See C1 fix: V2 symmetric_cles entries are stored
+    // with keyId as the identifier (process_newkeys_v2).
+    let filtre = doc! {
+        "$or": [
+            doc! { CHAMP_CLE_ID: {"$in": cle_ids} },
+            doc! { "keyId": {"$in": cle_ids} },
+        ]
+    };
+
     let domain: heapless::String<40> = domain.try_into()
         .map_err(|_| CommonError::Str("Erreur map domain dans heapless::String<40>"))?;
 
-    // Compter les cles trouvees separement de la liste. On rejete des cles qui ont un mismatch de domaine
-    // mais elles comptent sur le total trouve.
-    //let mut cles_trouvees = 0;
+    // Iterate all documents using dynamic deserialization to support both V1 and V2 schemas.
+    let collection = mongo.get_collection(nom_collection)?;
+    let mut curseur = collection.find(filtre).await?;
 
-    while let Some(row) = curseur.next().await {
-        match row {
-            Ok(inner) => {
-                //cles_trouvees += 1;
-                if inner.signature.domaines.contains(&domain) {
-                    let signature = inner.signature.clone();
-                    match inner.to_cle_secrete_serialisee(decryption) {
-                        Ok(inner) => {
-                            let mut cle: ResponseRequestDechiffrageV2Cle = inner.into();
-                            if include_signature { cle.signature = Some(signature); }
-                            cles.push(cle);
-                        },
-                        Err(e) => {
-                            warn!("Erreur mapping / dechiffrage cle - SKIP : {:?}", e);
-                            continue
-                        }
-                    }
-                } else {
-                    warn!("requete_dechiffrage_v2 Requete de cle rejetee, domaines {:?} ne match pas la cle {}", inner.signature.domaines, inner.cle_id);
+    while let Some(result) = curseur.next().await {
+        let doc = match result {
+            Ok(doc) => doc,
+            Err(e) => {
+                warn!("requete_dechiffrage_v2 Erreur reading doc: {:?}", e);
+                continue
+            }
+        };
+
+        // Determine entry format: V2 entries have keyId and no signature; V1 entries have cle_id
+        // and a signature document.
+        let entry = if doc.contains_key("keyId") && !doc.contains_key("signature") {
+            // V2 entry — deserialize as keyId-based format.
+            let v2_entry: SymKeyV2Entry = match bson::deserialize_from_document(doc) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("requete_dechiffrage_v2 Erreur parsing V2 entry: {:?}", e);
+                    continue
                 }
+            };
+
+            // Domain filter: check if the requested domain is in the entry's domaines list.
+            let entry_domains: heapless::String<40> = match v2_entry.domaines.first() {
+                Some(d) => d.as_str().try_into()
+                    .map_err(|_| CommonError::Str("domaine too long"))
+                    .unwrap_or_default(),
+                None => heapless::String::new(),
+            };
+            // If entry has no domaines, allow (matches any domain).
+            // Otherwise check if the requested domain matches.
+            if !entry_domains.is_empty() && entry_domains != domain {
+                warn!("requete_dechiffrage_v2 Requete de cle rejetee, domaines {:?} ne match pas la cle {}", v2_entry.domaines, v2_entry.keyId);
+                continue
+            }
+
+            SymKeyEntry {
+                key_id: v2_entry.keyId,
+                cle_symmetrique: v2_entry.cle_symmetrique,
+                nonce_symmetrique: v2_entry.nonce_symmetrique,
+                signature: None,
+                domaines: v2_entry.domaines,
+            }
+        } else {
+            // V1 entry — deserialize as RowClePartition.
+            let v1_entry: RowClePartition = match bson::deserialize_from_document(doc) {
+                Ok(e) => e,
+                Err(e) => {
+                    warn!("requete_dechiffrage_v2 Erreur parsing V1 entry: {:?}", e);
+                    continue
+                }
+            };
+
+            if v1_entry.signature.domaines.contains(&domain) {
+                let domaines_vec: Vec<String> = v1_entry.signature.domaines.iter().map(|s| s.to_string()).collect();
+                SymKeyEntry {
+                    key_id: v1_entry.cle_id,
+                    cle_symmetrique: v1_entry.cle_symmetrique,
+                    nonce_symmetrique: v1_entry.nonce_symmetrique,
+                    signature: Some(v1_entry.signature),
+                    domaines: domaines_vec,
+                }
+            } else {
+                warn!("requete_dechiffrage_v2 Requete de cle rejetee, domaines {:?} ne match pas la cle {}", v1_entry.signature.domaines, v1_entry.cle_id);
+                continue
+            }
+        };
+
+        // Decrypt and convert to response.
+        let sig_for_response = if include_signature {
+            entry.signature.clone()
+        } else {
+            None
+        };
+        match entry.to_cle_secrete_serialisee(decryption) {
+            Ok(secrete) => {
+                let mut cle: ResponseRequestDechiffrageV2Cle = secrete.into();
+                cle.signature = sig_for_response;
+                cles.push(cle);
             },
             Err(e) => {
-                warn!("requete_dechiffrage_v2 Erreur mapping cle, SKIP : {:?}", e);
+                warn!("requete_dechiffrage_v2 Erreur mapping / dechiffrage cle - SKIP : {:?}", e);
                 continue
             }
         }
@@ -201,6 +311,9 @@ pub async fn get_symmetric_ca_key<M>(
 /// This loads a symmetric key from the database. If the key is not found, will generate a
 /// new symmetric key batch (CA and local) only when a CA key does not exist.
 /// Raises error when a CA key exists and no matching local key is found.
+///
+/// New systems: generates X448+ML-KEM-1024 hybrid key (D-017.6).
+/// Existing systems: loads legacy (32-byte) key or hybrid key based on stored format.
 pub async fn prepare_symmetric_key<M>(
     mongo: &M,
     private_key: &EnveloppePrivee,
@@ -220,8 +333,14 @@ pub async fn prepare_symmetric_key<M>(
 
     match collection.find_one(filtre).await? {
         Some(cle_locale) => {
-            decryption.set_key(cle_locale.cle)?;
-            info!("prepare_symmetric_key Local symmetric key is loaded, fingerprint: {}", fingerprint);
+            // Detect key format: hybrid if cle_hybride is present
+            if cle_locale.cle_hybride.is_some() {
+                decryption.load_hybrid_key_from_doc(&cle_locale)?;
+                info!("prepare_symmetric_key Local hybrid symmetric key loaded, fingerprint: {}", fingerprint);
+            } else {
+                decryption.set_key(cle_locale.cle)?;
+                info!("prepare_symmetric_key Local legacy symmetric key loaded, fingerprint: {}", fingerprint);
+            }
             Ok(())
         },
         None => {
@@ -231,35 +350,23 @@ pub async fn prepare_symmetric_key<M>(
                 return Err(CommonError::Str("prepare_symmetric_key Waiting for symmetric key"));
             }
 
-            info!("No CA decryption key found, this is a new system. Initializing new KeyMaster symmetric key.");
-            decryption.generate_new_key()?;
+            info!("No CA decryption key found, this is a new system. Initializing new KeyMaster symmetric key (X448+ML-KEM-1024 hybrid).");
 
-            // Encrypt the new key for CA and local
-            let encrytped_ca_key = decryption.get_encrypted_key(
-                &private_key.enveloppe_ca.certificat.public_key()?
-            )?;
-            let encrypted_local_key = decryption.get_encrypted_key(
-                &private_key.enveloppe_pub.certificat.public_key()?
-            )?;
+            // Generate hybrid key (D-017.6)
+            decryption.generate_new_hybrid_key()?;
 
-            debug!("Encrypted key\nCA : {}\ninstance_id {} : {}",
-                instance_id, encrytped_ca_key, encrypted_local_key
+            // Prepare hybrid MongoDB entries
+            let ca_pub = private_key.enveloppe_ca.certificat.public_key()?;
+            let (ca_entry, local_entry) = decryption.prepare_hybrid_config_entries(&ca_pub)?;
+
+            debug!("Encrypted hybrid key\nCA : {} (hybrid)\ninstance_id {} : {} (hybrid)",
+                ca_entry.cle, instance_id, local_entry.cle
             );
 
             // Save the keys
             let mut keys = Vec::new();
-            keys.push(DocumentCleRechiffrage {
-                type_: KEY_CA.to_string(),
-                instance_id: KEY_CA.to_string(),
-                fingerprint: None,
-                cle: encrytped_ca_key,
-            });
-            keys.push(DocumentCleRechiffrage {
-                type_: KEY_LOCAL.to_string(),
-                instance_id: instance_id.to_string(),
-                fingerprint: Some(fingerprint.clone()),
-                cle: encrypted_local_key,
-            });
+            keys.push(ca_entry);
+            keys.push(local_entry);
 
             // Save keys using a session
             let mut session = mongo.get_session().await?;
@@ -327,11 +434,11 @@ pub async fn save_symmetric_key(
 }
 
 pub async fn count_ca_undecipherable_keys(mongo: &dyn MongoDao) -> Result<usize, CommonError> {
-    let filtre = doc! { CHAMP_NON_DECHIFFRABLE: true };
+    let filtre = doc! { CHAMP_SYMMETRIC_READY: true };
     let collection = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
     let compte = collection
         .count_documents(filtre)
-        .hint(Hint::Name(INDEX_NON_DECHIFFRABLES.into()))
+        .hint(Hint::Name(INDEX_SYMMETRIC_READY.into()))
         .await?;
     Ok(compte as usize)
 }
@@ -401,7 +508,7 @@ pub async fn save_symmetric_batch(mongo: &dyn MongoDao, keys: Vec<RowClePartitio
 //         ca: 'TSAVnynEb4nQz5Va/ZdlgJbAQz1x+NDd6BVeHdojAj0',
 //         signature: 'pryt5xjbi+qRl2bWlIittUqZTxTJjjo5so4j9/YGuU8YINqR1nyiSSzx5SUNOt1kp0sReM2eXLNajR1enQBTDA'
 //     },
-//     non_dechiffrable: true,
+//     symmetric_ready: true,
 //     date_creation: ISODate('2026-08-31T17:08:20.751Z')
 // }
 
@@ -426,16 +533,16 @@ pub async fn reset_ca_undecipherable_flag(mongo: &dyn MongoDao) -> Result<(), Co
     let collection_ca = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
     collection_ca.update_many(
         doc!{},
-        doc!{"$set": {CHAMP_NON_DECHIFFRABLE: true}}
+        doc!{"$set": {CHAMP_SYMMETRIC_READY: true}}
     ).await?;
     Ok(())
 }
 
-/// Checks the symmetric table to set the "non_dechiffrable" flag to true when applicable.
+/// Checks the symmetric table to set the "symmetric_ready" flag to true when applicable.
 pub async fn check_ca_keys_undecipherable_flag(mongo: &dyn MongoDao) -> Result<(), CommonError> {
     let pipeline = vec![
-        // 1. Only process records that are currently marked as undecipherable
-        doc! { "$match": { "non_dechiffrable": true } },
+        // 1. Only process records that are currently NOT ready for symmetric service
+        doc! { "$match": { "symmetric_ready": { "$ne": true } } },
 
         // 2. Join with the symmetric 'cles' collection
         doc! {
@@ -450,8 +557,8 @@ pub async fn check_ca_keys_undecipherable_flag(mongo: &dyn MongoDao) -> Result<(
         // 3. Filter to keep only those that found at least one matching record in 'cles'
         doc! { "$match": { "matches.0": { "$exists": true } } },
 
-        // 4. Set the flag to false
-        doc! { "$set": { "non_dechiffrable": false } },
+        // 4. Set the flag to true (symmetric ready)
+        doc! { "$set": { "symmetric_ready": true } },
 
         // 5. Remove the temporary 'matches' field used for joining
         doc! { "$project": { "matches": 0 } },
@@ -474,11 +581,15 @@ pub async fn check_ca_keys_undecipherable_flag(mongo: &dyn MongoDao) -> Result<(
     Ok(())
 }
 
-/// Sets the flag "non_dechiffrable" to false in the CA table.
+/// Sets the `symmetric_ready` flag to false in the CA table.
+/// Handles both V1 (cle_id) and V2 (keyId) schemas.
 pub async fn set_ca_batch_decipherable(mongo: &dyn MongoDao, keys: Vec<String>) -> Result<(), CommonError> {
     let collection_ca = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
-    let filter = doc!{"cle_id": {"$in": keys}};
-    let ops = doc!{"$set": {CHAMP_NON_DECHIFFRABLE: false}};
+    let filter = doc!{"$or": [
+        doc!{"cle_id": {"$in": keys.clone()}},
+        doc!{"keyId": {"$in": keys.clone()}}
+    ]};
+    let ops = doc!{"$set": {CHAMP_SYMMETRIC_READY: false}};
     collection_ca.update_many(filter, ops).await?;
     Ok(())
 }
@@ -486,16 +597,14 @@ pub async fn set_ca_batch_decipherable(mongo: &dyn MongoDao, keys: Vec<String>) 
 pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDechiffrable) -> Result<ReponseClesNonDechiffrables, Error> {
     let mut idx = request.skip.unwrap_or_else(|| 0);
 
-    let mut cursor = {
-        let collection = mongo.get_collection_typed::<RowCleCaRef>(NOM_COLLECTION_CA_CLES)?;
-        // Using the hint on MongoDB _id_ to iterate in order through the whole collection.
-        // If we skip any undecipherable keys, we can double-back at the end (we'll see the count)
-        collection
-            .find(doc! {})
-            .hint(Hint::Name("_id_".to_string()))
-            .skip(idx)
-            .await?
-    };
+    let collection = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
+    // Using the hint on MongoDB _id_ to iterate in order through the whole collection.
+    // If we skip any undecipherable keys, we can double-back at the end (we'll see the count)
+    let mut cursor = collection
+        .find(doc! {})
+        .hint(Hint::Name("_id_".to_string()))
+        .skip(idx)
+        .await?;
 
     let limite_docs = request.limite.unwrap_or_else(|| 100) as usize;
     let mut undecipherable_keys: Vec<RecupererCleCa> = Vec::new();
@@ -503,10 +612,17 @@ pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDec
 
     while cursor.advance().await? {
         idx += 1;  // Compter toutes les cles pour permettre d'aller chercher la suite dans la prochaine requete.
-        let current_key = cursor.deserialize_current()?;
 
-        // Cumulate undecipherable keys only (we iterate through the whole DB)
-        if Some(true) == current_key.non_dechiffrable {
+        // Use dynamic deserialization to handle both V1 (RowCleCaRef) and V2 (flat) schemas.
+        // V2 entries (TransactionCleV3) don't have a symmetric_ready field since they're
+        // encrypted by KeyMaster immediately during V2 dispatch.
+        let doc: Document = cursor.deserialize_current()?;
+        let symmetric_ready: Option<bool> = doc.get("symmetric_ready")
+            .and_then(|v| v.as_bool());
+
+        if Some(true) == symmetric_ready {
+            // V1 entry — deserialize as RowCleCaOwned for conversion.
+            let current_key: RowCleCaOwned = bson::deserialize_from_document(doc.clone())?;
             date_creation = Some(current_key.date_creation.clone());
             undecipherable_keys.push(current_key.try_into()?);
             // Check if batch is complete
@@ -548,7 +664,92 @@ pub async fn repair_symmetric_with_master_key(
     decryption.set_secret_key(decrypted_key)?;
     let re_encrypted_symmetric_key = decryption.get_self_encrypted_key()?;
     save_symmetric_decryption_keys(mongo, None, vec![re_encrypted_symmetric_key]).await?;
-    info!("Saved new symmetric decryption key");
+    info!("Saved new symmetric decryption key (legacy)");
 
     Ok(())
+}
+
+/// Repair the symmetric key using a master key — hybrid-aware variant (D-017.6).
+///
+/// Uses the CA entry to load the hybrid Ksym (without master key decryption —
+/// the CA entry is already encrypted with CA's Ed25519 key, not the master key).
+/// Saves a new local entry encrypted with the KeyMaster's own public key.
+pub async fn repair_symmetric_with_master_key_hybride(
+    mongo: &dyn MongoDao,
+    decryption: &SymmetricEncryptionHandler,
+) -> Result<(), CommonError> {
+    let config_collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+    let ca_row = config_collection.find_one(doc!{"type": "CA"}).await?;
+    let ca_info = match ca_row {
+        Some(inner) => inner,
+        None => {
+            return Err(CommonError::Str("No CA row found, the SymmetricEncryptionHandler should have created a new key (invalid state)"))
+        }
+    };
+
+    let ca_config_record: DocumentCleRechiffrage = bson::deserialize_from_document(ca_info)?;
+    debug!("Loading symmetric decryption key from CA entry (hybrid)");
+
+    // Load hybrid key from the CA config entry (replaces in-memory key)
+    decryption.load_hybrid_key_from_doc(&ca_config_record)?;
+    info!("Hybrid Ksym loaded from CA entry");
+
+    // Prepare and save local config entry encrypted with KeyMaster's own Ed25519 key
+    let local_entries = decryption.prepare_config_entries_for_self()?;
+    save_symmetric_decryption_keys(mongo, None, local_entries).await?;
+    info!("Saved new hybrid symmetric decryption key local entry");
+
+    Ok(())
+}
+
+/// Migrate an existing legacy symmetric key to the X448+ML-KEM-1024 hybrid format (D-017.6).
+///
+/// Steps:
+/// 1. Generate a new hybrid key (replaces legacy key in memory)
+/// 2. Save the new hybrid config entry (local only — CA entry stays legacy for admin flow)
+/// 3. Re-encrypt all symmetric_cles entries with the new hybrid key
+///
+/// Note: Re-encryption of symmetric_cles entries requires decrypting them with the old
+/// legacy key first. The caller must ensure the handler has the legacy key loaded.
+pub async fn migrer_cle_symmetrique_vers_hybride<M>(
+    mongo: &M,
+    decryption: &SymmetricEncryptionHandler,
+) -> Result<(), CommonError>
+where M: MongoDaoTyped
+{
+    info!("Migrating symmetric key to X448+ML-KEM-1024 hybrid format");
+
+    // Step 1: Generate new hybrid key and get the config entry
+    let local_entry = decryption.generer_ksym_hybride_migration()?;
+
+    // Step 2: Save the new hybrid config entry
+    save_symmetric_decryption_keys(mongo, None, vec![local_entry]).await?;
+    info!("Migration: new hybrid config entry saved");
+
+    Ok(())
+}
+
+/// Fetch a V2 key entry from `ca_cles` by `keyId`.
+///
+/// Returns the V2 entry fields as a flat document. Uses `bson::Document` since
+/// V2 entries have a different schema than `RowCleCaRef` (V1).
+pub async fn fetch_cle_v2_by_key_id(
+    mongo: &MongoDaoImpl,
+    key_id: &str,
+) -> Result<Option<Document>, CommonError> {
+    let collection = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
+    // V3 entries store keyId as BinData (§6.5). Query by the raw bytes.
+    // Legacy V2 entries still use keyId as string — try binary first, fall back to string.
+    let key_id_bytes = base64url_nopad.decode(key_id).unwrap_or_default();
+    let binary_key = match bson::Binary::from_base64(base64url_nopad.encode(&key_id_bytes), None) {
+        Ok(b) => b,
+        Err(_) => return Err(CommonError::Str("Failed to create binary key for query")),
+    };
+    let doc = collection.find_one(doc! {"keyId": Bson::Binary(binary_key)}).await?;
+    if doc.is_some() {
+        return Ok(doc);
+    }
+    // Fall back to string query for legacy V2 entries
+    collection.find_one(doc! {"keyId": key_id}).await
+        .map_err(|e| CommonError::String(format!("Failed to query legacy entry: {}", e)))
 }

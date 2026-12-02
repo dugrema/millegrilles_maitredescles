@@ -67,7 +67,7 @@ pub async fn legacy_transaction_cle(mongo: &dyn MongoDao, wrapper: TransactionWr
     let insert_doc = RowCleCaRef {
         cle_id: key_id.as_str(),
         signature: (&signature).into(),
-        non_dechiffrable: Some(true),
+        symmetric_ready: Some(false),
         date_creation: wrapper.message.estampille,
         format: transaction_cle.format,
         iv: match transaction_cle.iv.as_ref() { Some(value) => Some(value.as_str()), None => None },

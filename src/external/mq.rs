@@ -90,6 +90,7 @@ pub fn init_ca_queues(mq: &MessagingServiceImpl) -> Result<(), CommonError> {
         queue_name: Some(format!("{}/{}", DOMAINE_NOM, QUEUE_CA_NEWKEYS)),
         routing_keys: vec![
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_AJOUTER_CLE_DOMAINES), exchange: Securite::L1Public },
+            ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_AJOUTER_CLE_DOMAINES_V2), exchange: Securite::L1Public },
         ],
         ttl: Some(900_000), // These are keys to save - give 15 minutes to come back and save
         durable: true,
@@ -131,6 +132,7 @@ pub fn init_symmetric_queues(config: &dyn ConfigService, mq: &MessagingServiceIm
         queue_name: Some(format!("{}/{}", DOMAINE_NOM, QUEUE_SYMMETRIC_NEWKEYS)),
         routing_keys: vec![
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_AJOUTER_CLE_DOMAINES), exchange: Securite::L1Public },
+            ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_AJOUTER_CLE_DOMAINES_V2), exchange: Securite::L1Public },
         ],
         ttl: Some(900_000),
         durable: true,

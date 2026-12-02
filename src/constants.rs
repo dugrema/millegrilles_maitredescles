@@ -8,7 +8,7 @@ pub const NOM_COLLECTION_CONFIGURATION: &str = "MaitreDesCles/configuration";
 pub const INDEX_CLES_HACHAGE_BYTES: &str = "index_hachage_bytes";
 pub const INDEX_CLE_ID: &str = "index_cle_id";
 //pub const INDEX_CLES_HACHAGE_BYTES_DOMAINES: &str = "index_hachage_bytes_domaines";
-pub const INDEX_NON_DECHIFFRABLES: &str = "index_non_dechiffrables";
+pub const INDEX_SYMMETRIC_READY: &str = "index_symmetric_ready";
 pub const INDEX_REDO_LOG_ID: &str = "redo_log_id";
 pub const NOM_Q_DECHIFFRAGE: &str = "MaitreDesCles/dechiffrage";
 pub const REQUETE_SYNCHRONISER_CLES: &str = "synchroniserCles";
@@ -25,6 +25,7 @@ pub const COMMAND_CERTIFICATE_ROTATION: &str = "rotationCertificat";
 
 pub const TRANSACTION_CLE: &str = "cle";
 pub const TRANSACTION_CLE_V2: &str = "cleV2";
+pub const TRANSACTION_CLE_V3: &str = "cleV3";
 pub const CHAMP_CLE_SYMMETRIQUE: &str = "cle_symmetrique";
 pub const CHAMP_NONCE_SYMMETRIQUE: &str = "nonce_symmetrique";
 // pub const EVENEMENT_RESET_CLES_NON_DECHIFFRABLES: &str = "resetClesNonDechiffrables";
@@ -38,7 +39,7 @@ pub const CHAMP_LISTE_HACHAGE_BYTES: &str = "liste_hachage_bytes";
 // pub const CHAMP_LISTE_FINGERPRINTS: &str = "liste_fingerprints";
 pub const CHAMP_LISTE_CLE_REF: &str = "liste_cle_ref";
 pub const CHAMP_LISTE_CLE_ID: &str = "liste_cle_id";
-pub const CHAMP_NON_DECHIFFRABLE: &str = "non_dechiffrable";
+pub const CHAMP_SYMMETRIC_READY: &str = "symmetric_ready";
 pub const CHAMP_DERNIERE_PRESENCE: &str = "derniere_presence";
 // pub const CHAMP_FINGERPRINT_PK: &str = "fingerprint_pk";
 pub const CHAMP_CLE_ID: &str = "cle_id";
@@ -60,6 +61,8 @@ pub const COMMAND_REPAIR_SYMMETRIC_KEY: &str = "repairSymmetricKey";
 
 pub const COMMANDE_RECHIFFRER_BATCH: &str = "rechiffrerBatch";
 
+pub const COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE: &str = "migrerCleSymmetriqueHybride";
+
 pub const INDEX_RECHIFFRAGE_PK: &str = "fingerprint_pk";
 pub const INDEX_CONFIRMATION_CA: &str = "confirmation_ca";
 
@@ -75,6 +78,7 @@ pub const NOM_Q_CA_TRIGGERS: &str = "MaitreDesCles/CA/triggers";
 pub const REQUETE_CLES_NON_DECHIFFRABLES: &str = "clesNonDechiffrables";
 pub const REQUETE_CLES_NON_DECHIFFRABLES_V2: &str = "clesNonDechiffrablesV2";
 pub const REQUETE_COMPTER_CLES_NON_DECHIFFRABLES: &str = "compterClesNonDechiffrables";
+pub const REQUETEROUPTE_CLE_V2: &str = "recupererCleV2";
 pub const COMMANDE_RESET_NON_DECHIFFRABLE: &str = "resetNonDechiffrable";
 
 pub const NOM_COLLECTION_TRANSACTIONS_CA: &str = "MaitreDesCles/CA/redolog";

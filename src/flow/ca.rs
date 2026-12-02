@@ -1,20 +1,28 @@
 use crate::constants::*;
-use crate::external::mongo::{check_ca_keys_undecipherable_flag, check_key_exists, count_ca_undecipherable_keys, create_index_mongodb_ca, fetch_key_batch_db, reset_ca_undecipherable_flag};
+use crate::external::mongo::{check_ca_keys_undecipherable_flag, check_key_exists, count_ca_undecipherable_keys, create_index_mongodb_ca, fetch_cle_v2_by_key_id, fetch_key_batch_db, reset_ca_undecipherable_flag};
 use crate::external::mq::{QUEUE_CA_BACKUP, QUEUE_CA_NEWKEYS, QUEUE_CA_REQUESTS, QUEUE_CA_TICKER, init_ca_queues};
 use crate::flow::maintenance::validate_ticker;
 use crate::flow::transactions::KeyMasterTransactionService;
-use crate::models::TransactionCleV2;
-use crate::models::{RequeteClesNonDechiffrable, UndecipherableKeyCountResponse};
+use crate::models::{RecupererCleV2, RequeteClesNonDechiffrable, RequeteRecupererCleV2, TransactionCleV2, TransactionCleV3, UndecipherableKeyCountResponse};
 use millegrilles_common_rust::certificats::VerificateurPermissions;
+use millegrilles_common_rust::chacha20poly1305::Nonce;
 use millegrilles_common_rust::chiffrage_cle::CommandeAjouterCleDomaine;
 use millegrilles_common_rust::chrono::{Datelike, Timelike, Utc, Weekday};
 use millegrilles_common_rust::constantes::*;
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::futures::StreamExt;
+use millegrilles_common_rust::hex;
 use millegrilles_common_rust::messages_generiques::MessageCedule;
+use millegrilles_common_rust::millegrilles_cryptographie::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
+use millegrilles_common_rust::millegrilles_cryptographie::cle_entree;
+use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{CleEntreeV2, TAILLE_CLE_SECRETE};
 use millegrilles_common_rust::millegrilles_cryptographie::messages_structs::MessageKind;
+use millegrilles_common_rust::millegrilles_cryptographie::kem;
+use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoCleX, EnveloppePrivee, PrivateKeyEncryptionKey, PrivateKeyPostQuantumEncryptionKey};
+use millegrilles_common_rust::millegrilles_cryptographie::ed25519_dalek::VerifyingKey;
 use millegrilles_common_rust::mongo_dao::{MongoDao, MongoDaoImpl, MongoDaoTyped};
-use millegrilles_common_rust::openssl::pkey::{PKey, Private};
+use millegrilles_common_rust::openssl::derive::Deriver;
+use millegrilles_common_rust::openssl::pkey::{PKey, Private, Public};
 use millegrilles_common_rust::tokio::task::JoinSet;
 use millegrilles_common_rust::tracing::{debug, error, info, warn};
 use millegrilles_common_rust::v3::facades::message_inbound::{MessageInboundValidator, MessageValidated};
@@ -22,10 +30,14 @@ use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFaca
 use millegrilles_common_rust::v3::impls::backup_restorer::RestorationState;
 use millegrilles_common_rust::v3::impls::messaging_service::MessagingServiceImpl;
 use millegrilles_common_rust::v3::{BackupService, PresenceService};
-use millegrilles_common_rust::{serde_json, tokio};
-use std::sync::Arc;
+use millegrilles_common_rust::{base64, bson, rand, serde_json, tokio};
+use millegrilles_common_rust::base64::engine::general_purpose::{STANDARD_NO_PAD as base64_nopad, URL_SAFE_NO_PAD as base64url_nopad};
+use millegrilles_common_rust::base64::Engine;
+use millegrilles_common_rust::millegrilles_cryptographie::hachages::{HachageCode, hacher_bytes_into};
 use millegrilles_common_rust::common_messages::BackupEvent;
 use millegrilles_common_rust::v3::models::ErrorMessage;
+use millegrilles_common_rust::bson::Binary;
+use std::sync::Arc;
 
 pub struct MaitreDesClesCAServiceImpl {
     // config: Arc<dyn ConfigService>,
@@ -34,6 +46,8 @@ pub struct MaitreDesClesCAServiceImpl {
     mongo: Arc<MongoDaoImpl>,
     // format: Arc<dyn FormatService>,
     backup: Arc<dyn BackupService>,
+    /// Private key envelope — provides backup key for generating backup_ct during V2 dispatch.
+    enveloppe_privee: Arc<EnveloppePrivee>,
 }
 
 impl MaitreDesClesCAServiceImpl {
@@ -44,6 +58,7 @@ impl MaitreDesClesCAServiceImpl {
         mongo: Arc<MongoDaoImpl>,
         // format: Arc<dyn FormatService>
         backup: Arc<dyn BackupService>,
+        enveloppe_privee: Arc<EnveloppePrivee>,
     ) -> Self {
         Self {
             // config,
@@ -52,6 +67,7 @@ impl MaitreDesClesCAServiceImpl {
             mongo,
             // format,
             backup,
+            enveloppe_privee,
         }
     }
 
@@ -146,6 +162,7 @@ impl MaitreDesClesCAServiceImpl {
                         self.outbound.as_ref(),
                         self.transaction.as_ref(),
                         self.mongo.as_ref(),
+                        self.enveloppe_privee.as_ref(),
                         message
                     ).await {
                         error!("process_newkeys_thread Saving key failed: {}", e);
@@ -307,31 +324,335 @@ async fn ticker_job_ca<M>(
     Ok(())
 }
 
+/// Process new key commands — handles both V1 (legacy) and V2 (flat JSON) formats.
+///
+/// **V1 (`CommandeAjouterCleDomaine`):** extracts signature → creates `TransactionCleV2` →
+/// stores via `TRANSACTION_CLE_V2` (legacy blob-based).
+///
+/// **V2 (`CommandeAjouterCleDomaineV2`):** validates keyId → generates backup-wrapped
+/// payload using backup key → creates `TransactionCleV3` → stores via `TRANSACTION_CLE_V3`.
+/// Backup-wrapped payload is created server-side (client has no backup key access).
 async fn process_newkeys<M>(
     outbound: &MessageOutboundFacade,
     transaction: &KeyMasterTransactionService,
     mongo: &M,
+    enveloppe_privee: &EnveloppePrivee,
     wrapper: MessageValidated
 ) -> Result<(), CommonError> where M: MongoDaoTyped {
     let delivery_info = wrapper.delivery_info.clone();
 
-    // Parse to validate and check for duplicates
-    let command: CommandeAjouterCleDomaine = wrapper.message.deserialize()?;
-    let signature = command.signature;
+    // Determine command version by action field
+    let action = wrapper.get_routing_action();
 
-    // Check if the key already exists.
-    let key_id = signature.get_cle_ref()?.to_string();
+    match action {
+        Some(COMMANDE_AJOUTER_CLE_DOMAINES_V2) => {
+            process_newkeys_v2(
+                outbound,
+                transaction,
+                mongo,
+                enveloppe_privee,
+                wrapper,
+            ).await
+        }
+        _ => {
+            // V1 legacy path
+            let command: CommandeAjouterCleDomaine = wrapper.message.deserialize()?;
+            let signature = command.signature;
 
-    if ! check_key_exists(mongo, key_id.as_str()).await? {
-        debug!("save_new_ca_key Saving new key with id {}", key_id);
+            // Check if the key already exists.
+            let key_id = signature.get_cle_ref()?.to_string();
 
-        // Generate a new transaction document
-        let value = serde_json::to_value(TransactionCleV2 { signature: signature.into_owned() })?;
-        transaction.process_value(DOMAINE_NOM, TRANSACTION_CLE_V2, value).await?;
+            if ! check_key_exists(mongo, key_id.as_str()).await? {
+                debug!("save_new_ca_key (V1) Saving new key with id {}", key_id);
+
+                // Generate a new transaction document
+                let value = serde_json::to_value(TransactionCleV2 { signature: signature.into_owned() })?;
+                transaction.process_value(DOMAINE_NOM, TRANSACTION_CLE_V2, value).await?;
+            }
+
+            outbound.respond(delivery_info, ErrorMessage::ok()).await
+        }
+    }
+}
+
+/// V2 new key dispatch: validate keyId, generate backup_ct, store in ca_cles.
+async fn process_newkeys_v2<M>(
+    outbound: &MessageOutboundFacade,
+    transaction: &KeyMasterTransactionService,
+    mongo: &M,
+    enveloppe_privee: &EnveloppePrivee,
+    wrapper: MessageValidated
+) -> Result<(), CommonError> where M: MongoDaoTyped {
+    let delivery_info = wrapper.delivery_info.clone();
+
+    // Deserialize V2 command
+    let command: millegrilles_common_rust::v3::models::CommandeAjouterCleDomaineV2 = wrapper.message.deserialize()?;
+
+    // Validate keyId signature against sender's certificate Ed25519 public key
+    let sender_ed_pub_raw = wrapper.certificate.pubkey()?;
+    let sender_ed_pub_hex = hex::encode(&sender_ed_pub_raw);
+    let mut buf_pubkey = [0u8; 32];
+    hex::decode_to_slice(&sender_ed_pub_raw, &mut buf_pubkey)
+        .map_err(|e| CommonError::String(format!("Invalid sender pubkey hex: {}", e)))?;
+    let sender_ed_verifying = VerifyingKey::from_bytes(&buf_pubkey)
+        .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?;
+
+    cle_entree::verifier_keyid(
+        &sender_ed_verifying,
+        &command.key_id,
+        &command.domaines,
+        &cle_entree::b64url_decode(&command.eph_pub)?,
+    ).map_err(|e| CommonError::String(format!("V2 keyId verification failed: {}", e)))?;
+
+    // Check if key already exists
+    let key_id = command.key_id.as_str();
+    if check_key_exists(mongo, key_id).await? {
+        debug!("V2 key already exists: {}", key_id);
+        return outbound.respond(delivery_info, ErrorMessage::ok()).await;
     }
 
+    // Generate backup-wrapped payload (CA server-side, client has no backup key access)
+    let (backup_ct, backup_key_id) = generer_backup_ct(&command, enveloppe_privee)?;
+
+    // Build TransactionCleV3
+    let transaction_v3 = TransactionCleV3 {
+        key_id: command.key_id.clone(),
+        domaines: command.domaines.clone(),
+        ct: command.ct.clone(),
+        eph_pub: command.eph_pub.clone(),
+        eph_algo: command.eph_algo.clone(),
+        nonce: command.nonce.clone(),
+        pqc_pub: command.pqc_pub.clone(),
+        pqc_algo: command.pqc_algo.clone(),
+        backup_key_id,
+        backup_ct,
+        sender_idmg: wrapper.certificate.get_common_name()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_default(),
+        sender_ed_pub: sender_ed_pub_hex,
+    };
+
+    let value = serde_json::to_value(&transaction_v3)?;
+    transaction.process_value(DOMAINE_NOM, TRANSACTION_CLE_V3, value).await?;
+
+    debug!("V2 key saved to ca_cles: keyId={}", command.key_id);
     outbound.respond(delivery_info, ErrorMessage::ok()).await
 }
+
+/// Generate backup-wrapped ct and backup_key_id for V2 dispatch.
+/// 
+/// 1. Decrypt client ct to get 32-byte symmetric key (using KeyMaster X25519 key)
+/// 2. Encrypt symmetric key with backup key (classical + optional hybrid)
+/// 3. Derive backup_key_id from backup key public key
+fn generer_backup_ct(
+    command: &millegrilles_common_rust::v3::models::CommandeAjouterCleDomaineV2,
+    enveloppe_privee: &EnveloppePrivee,
+) -> Result<(String, String), CommonError> {
+    use base64::Engine;
+    use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::TAILLE_CLE_SECRETE;
+
+    // Step 1: Decrypt original ct to get the 32-byte symmetric key
+    let cle_secrete = decrypt_original_ct(
+        &command.ct, &command.eph_pub, &command.eph_algo, &command.nonce,
+        &enveloppe_privee.private_encryption_key.key,
+    )?;
+
+    // Step 2: Get backup key classical public key bytes
+    let backup_classical_pub_raw = enveloppe_privee.private_encryption_key.key.raw_public_key()
+        .map_err(|e| CommonError::String(format!("backup key raw_public_key error: {}", e)))?;
+
+    // Step 3: Derive backup_key_id = base64url(first 16 bytes of BLAKE2s-256(pubKey))
+    let mut hash = [0u8; 32];
+    hacher_bytes_into(&backup_classical_pub_raw, HachageCode::Blake2s256, &mut hash);
+    let backup_key_id = base64_nopad.encode(&hash[..16]);
+
+    // Step 4: Encrypt symmetric key with backup key (classical + optional hybrid)
+    let backup_entry = chiffrer_symmetric_key_with_key(
+        &cle_secrete,
+        &backup_classical_pub_raw,
+        &enveloppe_privee.private_encryption_key.algo,
+        &enveloppe_privee.private_post_quantum_encryption_key,
+    )?;
+
+    Ok((backup_entry.ct, backup_key_id))
+}
+
+/// Decrypt the client ct to get the 32-byte symmetric key.
+fn decrypt_original_ct(
+    ct_b64url: &str,
+    eph_pub_b64url: &str,
+    eph_algo: &str,
+    nonce_b64url: &str,
+    keymaster_priv_key: &PKey<Private>,
+) -> Result<[u8; TAILLE_CLE_SECRETE], CommonError> {
+    let ct = cle_entree::b64url_decode(ct_b64url)?;
+    let eph_pub_raw = cle_entree::b64url_decode(eph_pub_b64url)?;
+    let nonce = cle_entree::b64url_decode(nonce_b64url)?;
+
+    // Reconstruct ephemeral public key from raw bytes
+    let eph_pub_id = match eph_algo {
+        "x25519" => millegrilles_common_rust::openssl::pkey::Id::X25519,
+        "x448" => millegrilles_common_rust::openssl::pkey::Id::X448,
+        _ => return Err(CommonError::Str("invalid ephAlgo")),
+    };
+    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, eph_pub_id)
+        .map_err(|e| CommonError::String(format!("Invalid ephPub: {}", e)))?;
+
+    // ECDH: derive shared secret
+    let shared = ecdh_compute(keymaster_priv_key, &eph_pub)?;
+    let chacha_key = kdf_classique(&shared, &eph_pub_raw);
+
+    let aead = ChaCha20Poly1305::new_from_slice(&chacha_key)
+        .map_err(|e| CommonError::String(format!("ChaCha20 init failed: {}", e)))?;
+    let nonce_arr = millegrilles_common_rust::chacha20poly1305::aead::Nonce::<ChaCha20Poly1305>::try_from(nonce.as_slice())
+        .map_err(|_| CommonError::Str("invalid nonce size"))?;
+    let plaintext = aead.decrypt(&nonce_arr, ct.as_ref())
+        .map_err(|e| CommonError::String(format!("ChaCha20 decrypt failed: {}", e)))?;
+
+    if plaintext.len() != TAILLE_CLE_SECRETE {
+        return Err(CommonError::Str("decrypted key has wrong length"));
+    }
+
+    let mut out = [0u8; TAILLE_CLE_SECRETE];
+    out.copy_from_slice(&plaintext);
+    Ok(out)
+}
+
+/// Encrypt a 32-byte symmetric key with the backup key (classical + optional hybrid).
+fn chiffrer_symmetric_key_with_key(
+    cle_secrete: &[u8; TAILLE_CLE_SECRETE],
+    backup_classical_pub_raw: &[u8],
+    backup_algo: &AlgoCleX,
+    backup_pq_key: &Option<PrivateKeyPostQuantumEncryptionKey>,
+) -> Result<CleEntreeV2, CommonError> {
+    use base64::Engine;
+    use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::TAILLE_CLE_SECRETE;
+    use millegrilles_common_rust::openssl::derive::Deriver;
+
+    // Generate ephemeral keypair (same curve as backup classical key)
+    let eph = match backup_algo {
+        AlgoCleX::X25519 => PKey::generate_x25519(),
+        AlgoCleX::X448 => PKey::generate_x448(),
+    }.map_err(|e| CommonError::String(format!("ephemeral gen error: {}", e)))?;
+    let eph_pub_raw = eph.raw_public_key().map_err(|e| CommonError::String(format!("eph pub error: {}", e)))?;
+    let eph_algo_str = backup_algo.nom();
+
+    let backup_entry = if let Some(pq_key) = backup_pq_key.as_ref() {
+        // Hybrid: ML-KEM + classical ECDH
+        let pq_pub_der = pq_key.key.public_key_to_der()
+            .map_err(|e| CommonError::String(format!("ML-KEM SPKI error: {}", e)))?;
+        let pq_param = pq_key.algo.vers_param_kem();
+        let pq_param_str = pq_param.algo();
+
+        // ML-KEM encapsulation
+        let (enc_pqc, shared_mlkem) = kem::encapsuler_spki(&pq_pub_der)
+            .map_err(|e| CommonError::String(format!("ML-KEM encapsulate error: {}", e)))?;
+
+        // Classical ECDH
+        let backup_classical_pub = PKey::public_key_from_raw_bytes(
+            backup_classical_pub_raw,
+            match backup_algo { AlgoCleX::X25519 => millegrilles_common_rust::openssl::pkey::Id::X25519, AlgoCleX::X448 => millegrilles_common_rust::openssl::pkey::Id::X448 },
+        )
+            .map_err(|e| CommonError::String(format!("backup pub key error: {}", e)))?;
+        let mut deriver = Deriver::new(&eph).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+        deriver.set_peer(&backup_classical_pub).map_err(|e| CommonError::String(format!("ECDH set_peer: {}", e)))?;
+        let mut shared_x = vec![0u8; backup_classical_pub.size()];
+        deriver.derive(&mut shared_x).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+        shared_x.truncate(backup_classical_pub.size());
+
+        // Hybrid KDF (key only)
+        let chacha_key = kdf_hybride(&shared_mlkem, &shared_x, &enc_pqc, &eph_pub_raw);
+        let mut nonce = [0u8; 12];
+        rand::fill(&mut nonce); // Random nonce (D-004)
+        let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
+        let nonce_arr = millegrilles_common_rust::chacha20poly1305::aead::Nonce::<ChaCha20Poly1305>::try_from(nonce.as_slice())
+            .expect("nonce size valid");
+        let ct = aead.encrypt(&nonce_arr, cle_secrete.as_ref())
+            .map_err(|e| CommonError::String(format!("ChaCha20 encrypt failed: {}", e)))?;
+
+        CleEntreeV2 {
+            keyId: String::new(),
+            version: cle_entree::CLE_ENTREE_VERSION,
+            domaines: vec![],
+            ephPub: base64_nopad.encode(&eph_pub_raw),
+            ephAlgo: eph_algo_str.to_string(),
+            nonce: base64_nopad.encode(&nonce),
+            ct: base64_nopad.encode(&ct),
+            pqcPub: Some(base64_nopad.encode(&enc_pqc)),
+            pqcAlgo: Some(pq_param_str.to_string()),
+        }
+    } else {
+        // Classical only: ECDH
+        let backup_classical_pub = PKey::public_key_from_raw_bytes(
+            backup_classical_pub_raw,
+            match backup_algo { AlgoCleX::X25519 => millegrilles_common_rust::openssl::pkey::Id::X25519, AlgoCleX::X448 => millegrilles_common_rust::openssl::pkey::Id::X448 },
+        )
+            .map_err(|e| CommonError::String(format!("backup pub key error: {}", e)))?;
+        let mut deriver = Deriver::new(&eph).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+        deriver.set_peer(&backup_classical_pub).map_err(|e| CommonError::String(format!("ECDH set_peer: {}", e)))?;
+        let mut shared = vec![0u8; backup_classical_pub.size()];
+        deriver.derive(&mut shared).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+        shared.truncate(backup_classical_pub.size());
+
+        // Classical KDF (key only)
+        let chacha_key = kdf_classique(&shared, &eph_pub_raw);
+        let mut nonce = [0u8; 12];
+        rand::fill(&mut nonce); // Random nonce (D-004)
+        let aead = ChaCha20Poly1305::new_from_slice(&chacha_key).expect("cle de 32 octets");
+        let nonce_arr = millegrilles_common_rust::chacha20poly1305::aead::Nonce::<ChaCha20Poly1305>::try_from(nonce.as_slice())
+            .expect("nonce size valid");
+        let ct = aead.encrypt(&nonce_arr, cle_secrete.as_ref())
+            .map_err(|e| CommonError::String(format!("ChaCha20 encrypt failed: {}", e)))?;
+
+        CleEntreeV2 {
+            keyId: String::new(),
+            version: cle_entree::CLE_ENTREE_VERSION,
+            domaines: vec![],
+            ephPub: base64_nopad.encode(&eph_pub_raw),
+            ephAlgo: eph_algo_str.to_string(),
+            nonce: base64_nopad.encode(&nonce),
+            ct: base64_nopad.encode(&ct),
+            pqcPub: None,
+            pqcAlgo: None,
+        }
+    };
+
+    Ok(backup_entry)
+}
+
+/// ECDH shared secret computation.
+fn ecdh_compute(priv_key: &PKey<Private>, peer_pub: &PKey<Public>) -> Result<Vec<u8>, CommonError> {
+    let mut deriver = Deriver::new(priv_key).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+    deriver.set_peer(peer_pub).map_err(|e| CommonError::String(format!("ECDH set_peer: {}", e)))?;
+    let mut secret = vec![0u8; peer_pub.size()];
+    deriver.derive(&mut secret).map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
+    secret.truncate(peer_pub.size());
+    Ok(secret)
+}
+
+/// Classical KDF: blake2s-256(shared || ephPub) -> chacha_key (nonce is random, D-004).
+fn kdf_classique(shared: &[u8], eph_pub: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(shared.len() + eph_pub.len());
+    buf.extend_from_slice(shared);
+    buf.extend_from_slice(eph_pub);
+    let mut h = [0u8; 32];
+    hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
+    h
+}
+
+/// Hybrid KDF: blake2s-256(mlkem_shared || x25519_shared || enc_pqc || ephPub).
+fn kdf_hybride(mlkem_shared: &[u8], shared: &[u8], enc_pqc: &[u8], eph_pub: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(mlkem_shared.len() + shared.len() + enc_pqc.len() + eph_pub.len());
+    buf.extend_from_slice(mlkem_shared);
+    buf.extend_from_slice(shared);
+    buf.extend_from_slice(enc_pqc);
+    buf.extend_from_slice(eph_pub);
+    let mut h = [0u8; 32];
+    hacher_bytes_into(&buf, HachageCode::Blake2s256, &mut h);
+    h
+}
+
 
 async fn process_requests(
     outbound: &MessageOutboundFacade,
@@ -355,6 +676,7 @@ async fn process_requests(
     match action.as_str() {
         REQUETE_COMPTER_CLES_NON_DECHIFFRABLES => request_count_undecipherable_keys(outbound, mongo, wrapper).await,
         REQUETE_CLES_NON_DECHIFFRABLES_V2 => request_fetch_key_batch(outbound, mongo, wrapper).await,
+        REQUETEROUPTE_CLE_V2 => request_recuperer_cle_v2(outbound, mongo, wrapper).await,
         _ => {
             warn!("process_requests (CA) Unsupported action type: {}", action);
             Err(CommonError::Str("Bad message, unsupported action type"))
@@ -482,5 +804,131 @@ async fn trigger_complete_backup(
             outbound.respond(wrapper.delivery_info, response).await.ok();
             Err(e)
         }
+    }
+}
+
+/// V2 key retrieval handler — client asks CA for a key by `keyId`.
+///
+/// Returns the V2 key entry fields stored in `ca_cles`, including the
+/// backup-wrapped `ct` that the client forwards to the symmetric service.
+async fn request_recuperer_cle_v2(
+    outbound: &MessageOutboundFacade,
+    mongo: &MongoDaoImpl,
+    wrapper: MessageValidated,
+) -> Result<(), CommonError> {
+    let request: RequeteRecupererCleV2 = wrapper.message.deserialize()?;
+
+    // Fetch the V2 entry by keyId from ca_cles
+    let doc = fetch_cle_v2_by_key_id(mongo, &request.key_id).await?;
+    let entry = match doc {
+        Some(d) => d,
+        None => {
+            warn!("Key not found: keyId={}", request.key_id);
+            let response = ErrorMessage {
+                ok: false, code: Some(404),
+                err: Some(format!("Key not found: {}", request.key_id)),
+            };
+            return outbound.respond(wrapper.delivery_info, response).await;
+        }
+    };
+
+    // Manually extract fields from the document, handling both string (legacy V2)
+    // and binary (V3 §6.5) storage formats.
+    let response = extract_cle_v2_response(&entry);
+
+    outbound.respond(wrapper.delivery_info, serde_json::to_value(&response)?).await
+}
+
+/// Extract a `RecupererCleV2` response from a MongoDB document.
+///
+/// Handles both legacy string fields and new V3 binary (BinData) fields (§6.5).
+fn extract_cle_v2_response(doc: &bson::Document) -> RecupererCleV2 {
+    use millegrilles_common_rust::bson::Bson;
+
+    let key_id = doc.get("keyId")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let domaines = doc.get("domaines")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    let ct = doc.get("ct")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let eph_pub = doc.get("ephPub")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let eph_algo = doc.get("ephAlgo")
+        .and_then(|v| v.as_str())
+        .unwrap_or("x25519")
+        .to_string();
+
+    let nonce = doc.get("nonce")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    let pqc_pub = doc.get("pqcPub")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        });
+
+    let pqc_algo = doc.get("pqcAlgo")
+        .and_then(|v| v.as_str())
+        .map(String::from);
+
+    let backup_key_id = doc.get("backupKeyId")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    // senderIdmg is always a string
+    let sender_idmg = doc.get("senderIdmg")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+
+    // senderEdPub may be string (legacy) or binary (V3 §6.5)
+    let sender_ed_pub = doc.get("senderEdPub")
+        .and_then(|v| match v {
+            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
+            Bson::String(s) => Some(s.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+
+    RecupererCleV2 {
+        key_id,
+        domaines,
+        ct,
+        eph_pub,
+        eph_algo,
+        nonce,
+        pqc_pub,
+        pqc_algo,
+        backup_key_id,
+        sender_idmg,
+        sender_ed_pub,
     }
 }

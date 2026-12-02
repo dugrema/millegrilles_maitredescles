@@ -94,12 +94,14 @@ impl AppContext {
         ));
 
         // Flow services (business logic)
+        let enveloppe_privee = config.get_configuration_pki().get_enveloppe_privee();
         let ca_service = Arc::new(
             MaitreDesClesCAServiceImpl::new(
                 outbound.clone(),
                 transaction.clone(),
                 mongo.clone(),
                 backup.clone(),
+                enveloppe_privee.clone(),
             )
         );
         let symmetric_service = Arc::new(
