@@ -27,6 +27,7 @@ services:
       - MG_MQ_SSL=on
       - MG_MQ_AUTH_CERT=on
       - KEYFILE=/run/secrets/key_cert.pem
+      - X25519KEYFILE=/run/secrets/xkey.pem
       - CAFILE=/run/secrets/millegrille.pem
       - MG_REDIS_URL=rediss://client_rust@redis:6379#insecure
       - MG_REDIS_PASSWORD_FILE=/run/secrets/redis.txt
@@ -48,6 +49,8 @@ services:
     secrets:
       - source: maitredescles
         target: key_cert.pem
+      - source: maitredescles_xkey
+        target: xkey.pem
       - source: passwd_redis
         target: redis.txt
     networks:
@@ -60,5 +63,7 @@ configs:
 secrets:
   maitredescles:
     file: ${MILLEGRILLES_ROOT}/secrets/maitredescles.pem
+  maitredescles_xkey:
+    file: ${MILLEGRILLES_ROOT}/secrets/maitredescles.xkey.pem
   passwd_redis:
     file: ${MILLEGRILLES_ROOT}/secrets/redis.txt

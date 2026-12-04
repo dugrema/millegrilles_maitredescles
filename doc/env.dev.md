@@ -17,6 +17,7 @@ Il est aussi possible de les exposer avec la commande :
 CAFILE=/var/opt/millegrilles/configuration/pki.millegrille.cert
 CERTFILE=/var/opt/millegrilles/secrets/pki.maitredescles.cert
 KEYFILE=/var/opt/millegrilles/secrets/pki.maitredescles.cle
+X25519KEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
 MG_MAITREDESCLES_MODE=CA_partition
 MG_MONGO_HOST=localhost
 MG_MQ_HOST=localhost

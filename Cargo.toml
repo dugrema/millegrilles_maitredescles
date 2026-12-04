@@ -8,8 +8,8 @@ edition = "2024"
 [dependencies]
 # millegrilles_common_rust = { git = "https://git.maple.maceroc.com/millegrilles_common_rust.git", tag = "2026.7-release" }
 # millegrilles_common_rust = { git = "https://git.maple.maceroc.com/millegrilles_common_rust.git", branch = "master" }
-# Local dev (cle_entree / kem / x509 X-Key extensions, branch x25519_refact2026)
-millegrilles_common_rust = { path = "/home/mathieu/RustroverProjects/millegrilles_common_rust" }
+millegrilles_common_rust = { git = "https://git.maple.maceroc.com/millegrilles_common_rust.git", branch = "x25519_refact2026" }
+# millegrilles_common_rust = { path = "/home/mathieu/RustroverProjects/millegrilles_common_rust" }
 
 serde = { version = "1.0.229", features = ["derive"] }
 
