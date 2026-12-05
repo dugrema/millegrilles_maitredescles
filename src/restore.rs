@@ -71,8 +71,16 @@ async fn restore(
             symmetric_service.repair_with_master_key(master_key).await?;
         },
         None => {
-            warn!("No CA master key provided - skipping undecipherable-key repair (backup-key restoration)");
+            warn!("No CA master key provided - skipping V1 undecipherable-key repair");
         },
+    }
+
+    // V2 refill from backup keys (D-025): rebuild the V2 symmetric_cles
+    // entries from the self-contained backup wraps in ca_cles. Independent of
+    // the V1 master-key repair above — runs whenever backup keys were given.
+    if let Some(backup_keys) = backup_keys {
+        let count = symmetric_service.refill_v2_from_backup_keys(backup_keys).await?;
+        info!("V2 symmetric keys refilled from backup material: {}", count);
     }
     info!("All keys have been restored and are ready");
 

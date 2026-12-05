@@ -34,7 +34,8 @@ use millegrilles_common_rust::bson::{doc, Document};
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
 use millegrilles_common_rust::openssl::pkey::{PKey, Private};
 use millegrilles_common_rust::tokio_stream::StreamExt;
-use millegrilles_common_rust::v3::models::ErrorMessage;
+use millegrilles_common_rust::mongodb::options::{UpdateOneModel, WriteModel};
+use millegrilles_common_rust::v3::models::{BackupPrivateKeys, ErrorMessage};
 // #[async_trait]
 // pub trait MaitreDesClesSymmetricService {}
 
@@ -244,6 +245,22 @@ impl MaitreDesClesSymmetricServiceImpl {
         decrypt_symmetric_keys_from_ca(self.mongo.as_ref(), self.decryption.as_ref(), master_key).await?;
 
         Ok(())
+    }
+
+    /// Rebuild V2 `symmetric_cles` entries from the backup-wrapped `ca_cles`
+    /// material using the system backup private keys (D-025).
+    ///
+    /// Restore-time operation (D-022): reads each V2 entry's self-contained
+    /// `EntreeBackupV1` blob, decrypts it with the backup keys, re-encrypts
+    /// with the current Ksym and upserts the minimal V2 symmetric document.
+    /// Requires neither the CA master key nor the (ephemeral) KeyMaster X25519
+    /// key. Ksym must already be loaded (`is_ready`).
+    pub async fn refill_v2_from_backup_keys(&self, backup_keys: &BackupPrivateKeys) -> Result<usize, CommonError> {
+        if ! self.decryption.is_ready() {
+            return Err(CommonError::Str(
+                "refill_v2_from_backup_keys: symmetric key (Ksym) not loaded — cannot re-encrypt"));
+        }
+        refill_symmetric_from_backup_cles(self.mongo.as_ref(), self.decryption.as_ref(), backup_keys).await
     }
 }
 
@@ -1016,4 +1033,135 @@ async fn decrypt_symmetric_keys_from_ca(
     info!("Re-encrypted {} keys in {} seconds", current_count, duration.num_seconds());
 
     Ok(())
+}
+
+/// Rebuild `symmetric_cles` entries for V2 keys from the backup-wrapped
+/// material (D-025).
+///
+/// For every V2 `ca_cles` entry (`keyId` present, `signature` absent — same
+/// detection pattern as `decrypt_symmetric_keys_from_ca` and
+/// `fetch_key_batch_db`, D-024), reads the self-contained backup wrap
+/// (`ct` = `EntreeBackupV1` JSON), decrypts it with the system backup private
+/// keys, re-encrypts with the current Ksym and upserts the minimal V2
+/// symmetric document (design §6.3). Used during restoration when
+/// `symmetric_cles` may be empty or hold ciphertext encrypted with a stale
+/// Ksym. Requires neither the CA master key nor the KeyMaster X25519 key.
+///
+/// Fail-closed (D-022 policy): a `backupKeyId` mismatch or any decryption
+/// error aborts the whole refill.
+///
+/// Returns the number of keys refilled.
+async fn refill_symmetric_from_backup_cles(
+    mongo: &MongoDaoImpl,
+    decryption: &SymmetricEncryptionHandler,
+    backup_keys: &BackupPrivateKeys,
+) -> Result<usize, CommonError> {
+    let start = Utc::now();
+
+    // Identifier of the provided backup keys, for the per-entry cross-check.
+    let expected_backup_key_id = backup_keys.key_id()?;
+
+    let collection_ca = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
+    let collection_keys = mongo.get_collection(NOM_COLLECTION_SYMMETRIQUE_CLES)?;
+
+    // V2 entries only: keyId present, signature absent.
+    let filter = doc! {
+        "keyId": { "$exists": true },
+        "signature": { "$exists": false },
+    };
+    let total_count = collection_ca.count_documents(filter.clone()).await? as usize;
+    let mut cursor = collection_ca.find(filter).await?;
+
+    const BATCH_SIZE: usize = 200;
+    let mut models: Vec<WriteModel> = Vec::with_capacity(BATCH_SIZE);
+    let mut count: usize = 0;
+    let mut log_last_update = Utc::now();
+    let log_interval = Duration::seconds(1);
+
+    while cursor.advance().await? {
+        let doc_ca: Document = cursor.deserialize_current()?;
+
+        // ca_cles V2 rows store `cle_id` as the base64url keyId string
+        // (`keyId` itself is BinData per §6.5); the symmetric document uses
+        // the string form for both fields (process_newkeys_v2 shape).
+        let cle_id = doc_ca.get_str("cle_id").map_err(|_| CommonError::String(
+            "refill_v2: V2 ca_cles entry without string cle_id".to_string()))?.to_string();
+        let domaines: Vec<String> = doc_ca.get_array("domaines")
+            .map_err(|e| CommonError::String(format!(
+                "refill_v2: invalid domaines for cle_id {}: {:?}", cle_id, e)))?
+            .iter()
+            .map(|v| v.as_str().map(|s| s.to_string()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| CommonError::String(format!(
+                "refill_v2: non-string domaine entry for cle_id {}", cle_id)))?;
+
+        // Fail-closed backup key cross-check (D-022 policy, same as the
+        // restore-header check).
+        let backup_key_id = doc_ca.get_str("backupKeyId").map_err(|_| CommonError::String(
+            format!("refill_v2: V2 entry without backupKeyId (cle_id {})", cle_id)))?;
+        if backup_key_id != expected_backup_key_id {
+            return Err(CommonError::String(format!(
+                "refill_v2: backupKeyId mismatch for cle_id {} (document: {}, provided keys: {}) — refusing to decrypt",
+                cle_id, backup_key_id, expected_backup_key_id)));
+        }
+
+        // Decrypt the self-contained backup wrap with the backup private keys.
+        let ct_json = doc_ca.get_str("ct")
+            .map_err(|_| CommonError::String(format!("refill_v2: V2 entry without ct (cle_id {})", cle_id)))?;
+        let entree = cle_entree::EntreeBackupV1::depuis_json(ct_json)
+            .map_err(|e| CommonError::String(format!(
+                "refill_v2: invalid backup wrap for cle_id {}: {:?}", cle_id, e)))?;
+        let cle_secrete = cle_entree::dechiffrer_cle_secrete_backup(
+            &entree,
+            &backup_keys.x448_priv,
+            backup_keys.mlkem_priv.as_ref(),
+        ).map_err(|e| CommonError::String(format!(
+            "refill_v2: backup decryption failed for cle_id {}: {:?}", cle_id, e)))?;
+
+        // Re-encrypt with the current Ksym.
+        let re_chiffree = decryption.encrypt(&cle_secrete)?;
+
+        // Upsert the minimal V2 symmetric document (design §6.3). Unlike the
+        // V1 path (insert_many), symmetric_cles is NOT truncated on restore,
+        // so rows may already exist: $set refreshes the secret material
+        // (e.g. after a Ksym rotation), $setOnInsert preserves the identity
+        // fields on first creation.
+        models.push(WriteModel::UpdateOne(UpdateOneModel::builder()
+            .namespace(collection_keys.namespace())
+            .filter(doc! { "cle_id": cle_id.clone() })
+            .update(doc! {
+                "$set": {
+                    "cle_symmetrique": re_chiffree.cle,
+                    "nonce_symmetrique": re_chiffree.nonce,
+                },
+                "$setOnInsert": {
+                    "keyId": cle_id.clone(),
+                    "cle_id": cle_id.clone(),
+                    "domaines": domaines,
+                },
+            })
+            .upsert(true)
+            .build()
+        ));
+        count += 1;
+
+        if models.len() >= BATCH_SIZE {
+            mongo.bulk_write(std::mem::take(&mut models), None, false).await?;
+            if log_last_update < Utc::now() - log_interval {
+                log_last_update = Utc::now();
+                let pct = 100f64 * count as f64 / total_count.max(1) as f64;
+                info!("V2 refill progress: {}/{} ({}%)", count, total_count, pct.round());
+            }
+        }
+    }
+
+    // Final batch
+    if ! models.is_empty() {
+        mongo.bulk_write(models, None, false).await?;
+    }
+
+    let duration = Utc::now().signed_duration_since(start);
+    info!("V2 refill from backup keys: {} keys re-encrypted in {} seconds", count, duration.num_seconds());
+
+    Ok(count)
 }
