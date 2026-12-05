@@ -137,6 +137,10 @@ async fn save_new_key_v3(
     // base64 decode/encode overhead on the critical path.
     let mut doc = bson::Document::new();
     doc.insert("keyId", bytes_to_bson_binary(&b64url_to_bytes(&transaction.key_id)));
+    // The CA collection has a unique index on cle_id (legacy V1 rows store the
+    // key reference there). V2 entries have no SignatureDomaines, so use the
+    // keyId as cle_id — otherwise every V2 insert collides on the null value.
+    doc.insert("cle_id", Bson::String(transaction.key_id.clone()));
     doc.insert("version", Bson::Int32(2));
     doc.insert("domaines", Bson::Array(
         transaction.domaines.iter().map(|d| Bson::String(d.clone())).collect()
