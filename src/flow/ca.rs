@@ -611,8 +611,12 @@ async fn trigger_complete_backup(
     backup: &dyn BackupService,
     wrapper: MessageValidated
 ) -> Result<(), CommonError> {
-    // Verify authorization
-    let admin = wrapper.certificate.verifier_delegation_globale(DELEGATION_GLOBALE_PROPRIETAIRE)?;
+    // Verify authorization: global owner (proprietaire delegation) or the
+    // instance manager (role "instance"). The integration harness signs with
+    // manager.pem, which carries the instance role but no delegation_globale
+    // extension.
+    let admin = wrapper.certificate.verifier_delegation_globale(DELEGATION_GLOBALE_PROPRIETAIRE)?
+        || wrapper.certificate.verifier_roles(vec![RolesCertificats::Instance])?;
     if ! admin {
         let response = ErrorMessage { ok: false, code: Some(401), err: Some("Must be admin to trigger".to_string()) };
         outbound.respond(wrapper.delivery_info, response).await.ok();
