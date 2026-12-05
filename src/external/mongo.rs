@@ -741,7 +741,10 @@ pub async fn fetch_cle_v2_by_key_id(
     // V3 entries store keyId as BinData (§6.5). Query by the raw bytes.
     // Legacy V2 entries still use keyId as string — try binary first, fall back to string.
     let key_id_bytes = base64url_nopad.decode(key_id).unwrap_or_default();
-    let binary_key = match bson::Binary::from_base64(base64url_nopad.encode(&key_id_bytes), None) {
+    // `Binary::from_base64` expects standard base64 (with padding) — keyIds
+    // contain base64url characters (`-`, `_`) that the standard decoder rejects.
+    use millegrilles_common_rust::base64::engine::general_purpose::STANDARD as base64_std;
+    let binary_key = match bson::Binary::from_base64(base64_std.encode(&key_id_bytes), None) {
         Ok(b) => b,
         Err(_) => return Err(CommonError::Str("Failed to create binary key for query")),
     };

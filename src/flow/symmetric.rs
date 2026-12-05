@@ -573,13 +573,16 @@ async fn process_newkeys_v2(
     let entry = command.construire_entree();
 
     // Sender's Ed25519 public key (from the message certificate) — required by
-    // the canonical primitives for keyId verification (D-001).
+    // the canonical primitives for keyId verification (D-001). `pubkey()`
+    // returns the raw 32-byte Ed25519 public key.
     let sender_ed_pub_raw = wrapper.certificate.pubkey()?;
-    let mut buf_pubkey = [0u8; 32];
-    millegrilles_common_rust::hex::decode_to_slice(&sender_ed_pub_raw, &mut buf_pubkey)
-        .map_err(|e| CommonError::String(format!("Invalid sender pubkey hex: {}", e)))?;
-    let sender_ed_verifying = VerifyingKey::from_bytes(&buf_pubkey)
-        .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?;
+    let sender_ed_verifying = {
+        let pubkey_arr: &[u8; 32] = sender_ed_pub_raw.as_slice().try_into()
+            .map_err(|_| CommonError::String(format!(
+                "Invalid sender pubkey length: {}", sender_ed_pub_raw.len())))?;
+        VerifyingKey::from_bytes(pubkey_arr)
+            .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?
+    };
 
     // Get KeyMaster's private encryption key
     let enveloppe = config.get_configuration_pki().get_enveloppe_privee();
@@ -618,6 +621,9 @@ async fn process_newkeys_v2(
     let collection = mongo.get_collection(NOM_COLLECTION_SYMMETRIQUE_CLES)?;
     let v2_doc = bson::doc! {
         "keyId": key_id,
+        // `cle_id` mirrors `keyId` for V2 entries: the collection has a unique
+        // index on `cle_id` and V2 documents without it would all collide on null.
+        "cle_id": key_id,
         "cle_symmetrique": cle_rechiffree.cle,
         "nonce_symmetrique": cle_rechiffree.nonce,
         "domaines": domaines,

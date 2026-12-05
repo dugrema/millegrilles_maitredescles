@@ -340,6 +340,7 @@ pub struct ReponseClesNonDechiffrables {
 /// The CA returns the backup-wrapped `ct` which the client forwards
 /// to the symmetric service for decryption (§6.2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RequeteRecupererCleV2 {
     /// Key identifier — the Ed25519 signature base64url (86 chars).
     pub key_id: String,
@@ -348,6 +349,7 @@ pub struct RequeteRecupererCleV2 {
 /// V2 key retrieval response — returns all V2 key entry fields
 /// stored in `ca_cles` (backup-wrapped `ct`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RecupererCleV2 {
     /// Key identifier (§4.5).
     pub key_id: String,

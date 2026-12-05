@@ -386,14 +386,19 @@ async fn process_newkeys_v2<M>(
     // Deserialize V2 command
     let command: millegrilles_common_rust::v3::models::CommandeAjouterCleDomaineV2 = wrapper.message.deserialize()?;
 
-    // Validate keyId signature against sender's certificate Ed25519 public key
+    // Validate keyId signature against sender's certificate Ed25519 public key.
+    // `pubkey()` returns the raw 32-byte Ed25519 public key.
     let sender_ed_pub_raw = wrapper.certificate.pubkey()?;
-    let sender_ed_pub_hex = hex::encode(&sender_ed_pub_raw);
-    let mut buf_pubkey = [0u8; 32];
-    hex::decode_to_slice(&sender_ed_pub_raw, &mut buf_pubkey)
-        .map_err(|e| CommonError::String(format!("Invalid sender pubkey hex: {}", e)))?;
-    let sender_ed_verifying = VerifyingKey::from_bytes(&buf_pubkey)
-        .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?;
+    // Stored as base64url (§6.5 — ca_cles.senderEdPub is binary, decoded from
+    // base64url by the transaction service).
+    let sender_ed_pub_b64 = cle_entree::b64url_encode(&sender_ed_pub_raw);
+    let sender_ed_verifying = {
+        let pubkey_arr: &[u8; 32] = sender_ed_pub_raw.as_slice().try_into()
+            .map_err(|_| CommonError::String(format!(
+                "Invalid sender pubkey length: {}", sender_ed_pub_raw.len())))?;
+        VerifyingKey::from_bytes(pubkey_arr)
+            .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?
+    };
 
     cle_entree::verifier_keyid(
         &sender_ed_verifying,
@@ -437,7 +442,7 @@ async fn process_newkeys_v2<M>(
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_default(),
-        sender_ed_pub: sender_ed_pub_hex,
+        sender_ed_pub: sender_ed_pub_b64,
     };
 
     let value = serde_json::to_value(&transaction_v3)?;

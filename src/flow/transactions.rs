@@ -146,7 +146,9 @@ async fn save_new_key_v3(
     doc.insert("nonce", bytes_to_bson_binary(&b64url_to_bytes(&transaction.nonce)));
     // ca_cles stores the backup-wrapped payload (backup_ct), not the client's
     // original ct which goes to the symmetric service only (§6.2.6).
-    doc.insert("ct", bytes_to_bson_binary(&b64url_to_bytes(&transaction.backup_ct)));
+    // backup_ct is the JSON serialization of EntreeBackupV1 — stored as a
+    // string (self-describing), not as base64url binary.
+    doc.insert("ct", Bson::String(transaction.backup_ct.clone()));
     if let Some(ref pqc_pub) = transaction.pqc_pub {
         doc.insert("pqcPub", bytes_to_bson_binary(&b64url_to_bytes(pqc_pub)));
     }
@@ -199,6 +201,9 @@ fn b64url_to_bytes(s: &str) -> Vec<u8> {
 
 /// Convert raw bytes to a BSON Binary field value for §6.5 storage.
 fn bytes_to_bson_binary(bytes: &[u8]) -> Bson {
-    let b64 = base64url_nopad.encode(bytes);
-    Bson::Binary(bson::Binary::from_base64(b64, None).expect("valid base64url"))
+    // `Binary::from_base64` expects standard base64 (with padding) — not
+    // base64url. Encode with the STANDARD engine for the round-trip.
+    use millegrilles_common_rust::base64::engine::general_purpose::STANDARD as base64_std;
+    let b64 = base64_std.encode(bytes);
+    Bson::Binary(bson::Binary::from_base64(&b64, None).expect("valid base64"))
 }
