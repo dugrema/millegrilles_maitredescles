@@ -155,6 +155,7 @@ pub fn init_symmetric_queues(config: &dyn ConfigService, mq: &MessagingServiceIm
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_RECHIFFRER_BATCH), exchange: Securite::L3Protege },
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMANDE_CLE_SYMMETRIQUE), exchange: Securite::L3Protege },
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMAND_CERTIFICATE_ROTATION), exchange: Securite::L3Protege },
+            ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE), exchange: Securite::L3Protege },
         ],
         ttl: Some(QUEUE_TTL_DEFAULT),
         durable: true,

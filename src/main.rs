@@ -15,6 +15,7 @@ use crate::state::AppContext;
 use external::crypto::SymmetricEncryptionHandler;
 use millegrilles_common_rust::mongo_dao::MongoDaoImpl;
 use millegrilles_common_rust::tracing::{debug, info, warn};
+use millegrilles_common_rust::v3::models::BackupPrivateKeys;
 use millegrilles_common_rust::v3::{ConfigService, PresenceService};
 use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFacade;
 use millegrilles_common_rust::{rustls, tokio as tokio};
@@ -29,11 +30,12 @@ async fn main() {
 
     let cli = Cli::parse();
     let master_key = parse_ca_password(&cli);
+    let backup_keys = parse_backup_keys(&cli);
 
     info!("Starting MaitreDesCles");
 
     // Start the application by creating the context. This starts all threads and connections.
-    let mut context = AppContext::new(&cli, master_key).await.expect("AppContext::new");
+    let mut context = AppContext::new(&cli, master_key, backup_keys).await.expect("AppContext::new");
     let shutdown_token = context.shutdown_token.clone();
 
     let shutdown_signal = async {
@@ -108,9 +110,17 @@ struct Cli {
     #[arg(long)]
     restore: bool,
 
-    /// Path to the master key file
+    /// Path to the CA master key file (legacy restoration path)
     #[arg(short, long)]
     capath: Option<String>,
+
+    /// Path to the system backup X448 private key PEM (V2 restoration path, D-022)
+    #[arg(long)]
+    backup_x448_path: Option<String>,
+
+    /// Path to the system backup ML-KEM private key PEM (V2 restoration path, D-022)
+    #[arg(long)]
+    backup_mlkem_path: Option<String>,
 
     /// Erases data tables and restores all records.
     #[arg(long)]
@@ -147,8 +157,68 @@ fn parse_ca_password (cli: &Cli) -> Option<PKey<Private>> {
 
         Some(private_key)
     } else {
-        eprintln!("Restoring keymaster requires the CA key (param --capath)");
-        std::process::exit(1);
+        // The CA master key is optional when backup keys are provided (D-022)
+        if cli.backup_x448_path.is_none() && cli.backup_mlkem_path.is_none() {
+            eprintln!("Restoring keymaster requires the CA key (param --capath) or the system backup keys (--backup-x448-path and --backup-mlkem-path)");
+            std::process::exit(1);
+        }
+        None
+    }
+}
+
+/// Load the system backup private keys (X448 + ML-KEM) for V2 restoration (D-022).
+/// Both PEM files must be provided together.
+fn parse_backup_keys(cli: &Cli) -> Option<BackupPrivateKeys> {
+    if ! cli.restore {
+        return None
+    }
+
+    match (cli.backup_x448_path.as_ref(), cli.backup_mlkem_path.as_ref()) {
+        (Some(x448_path), Some(mlkem_path)) => {
+            debug!("Backup key paths provided: {} / {}", x448_path, mlkem_path);
+
+            let x448_password = match rpassword::prompt_password("Enter backup X448 private key password: ") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Failed to read password: {}", e);
+                    std::process::exit(1);
+                }
+            };
+            let mlkem_password = match rpassword::prompt_password("Enter backup ML-KEM private key password: ") {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("Failed to read password: {}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            match BackupPrivateKeys::from_pem_files(
+                Path::new(x448_path),
+                Path::new(mlkem_path),
+                &x448_password,
+                &mlkem_password,
+            ) {
+                Ok(keys) => {
+                    match keys.key_id() {
+                        Ok(key_id) => info!("System backup keys loaded (backup_key_id {})", key_id),
+                        Err(e) => {
+                            eprintln!("Error computing backup key id: {}", e);
+                            std::process::exit(1);
+                        }
+                    }
+                    Some(keys)
+                },
+                Err(e) => {
+                    eprintln!("Error loading backup private keys: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        },
+        (None, None) => None,
+        _ => {
+            eprintln!("Both --backup-x448-path and --backup-mlkem-path must be provided for backup-key restoration");
+            std::process::exit(1);
+        }
     }
 }
 

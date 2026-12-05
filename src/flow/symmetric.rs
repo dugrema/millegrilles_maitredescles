@@ -11,15 +11,14 @@ use millegrilles_common_rust::certificats::VerificateurPermissions;
 use millegrilles_common_rust::chiffrage_cle::CommandeAjouterCleDomaine;
 use millegrilles_common_rust::chrono::{Duration, Timelike, Utc};
 use millegrilles_common_rust::common_messages::{ReponseRequeteDechiffrageV2, RequeteDechiffrage, ResponseRequestDechiffrageV2Cle};
-use millegrilles_common_rust::constantes::{DELEGATION_GLOBALE_PROPRIETAIRE, REQUETE_CERT_MAITREDESCLES, Securite};
+use millegrilles_common_rust::constantes::{COMMANDE_AJOUTER_CLE_DOMAINES_V2, DELEGATION_GLOBALE_PROPRIETAIRE, REQUETE_CERT_MAITREDESCLES, Securite};
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::messages_generiques::MessageCedule;
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::FormatChiffrage;
-use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::{SignatureDomaines, SignatureDomainesVersion};
+use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::SignatureDomainesVersion;
 use millegrilles_common_rust::millegrilles_cryptographie::messages_structs::MessageKind;
-use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoCleX, EnveloppeCertificat, PrivateKeyEncryptionKey};
+use millegrilles_common_rust::millegrilles_cryptographie::x509::EnveloppeCertificat;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree;
-use millegrilles_common_rust::millegrilles_cryptographie::chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
 use millegrilles_common_rust::mongo_dao::{MongoDao, MongoDaoImpl, MongoDaoTyped};
 use millegrilles_common_rust::tokio::task::JoinSet;
 use millegrilles_common_rust::tracing::{debug, error, info, warn};
@@ -34,7 +33,6 @@ use std::sync::Arc;
 use millegrilles_common_rust::bson::{doc, Document};
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
 use millegrilles_common_rust::openssl::pkey::{PKey, Private};
-use millegrilles_common_rust::openssl::derive::Deriver;
 use millegrilles_common_rust::tokio_stream::StreamExt;
 use millegrilles_common_rust::v3::models::ErrorMessage;
 // #[async_trait]
@@ -566,8 +564,7 @@ async fn process_newkeys_v2(
     wrapper: MessageValidated
 ) -> Result<(), CommonError> {
     use millegrilles_common_rust::v3::models::CommandeAjouterCleDomaineV2;
-    use millegrilles_common_rust::millegrilles_cryptographie::x509::PrivateKeyEncryptionKey;
-    use millegrilles_common_rust::base64::Engine;
+    use millegrilles_common_rust::millegrilles_cryptographie::ed25519_dalek::VerifyingKey;
 
     // Deserialize V2 command
     let command: CommandeAjouterCleDomaineV2 = wrapper.message.deserialize()?;
@@ -575,12 +572,38 @@ async fn process_newkeys_v2(
     // Build CleEntreeV2 for decryption
     let entry = command.construire_entree();
 
-    // Get KeyMaster's X25519 private key
-    let enveloppe = config.get_configuration_pki().get_enveloppe_privee();
-    let x25519_priv_key = &enveloppe.private_encryption_key;
+    // Sender's Ed25519 public key (from the message certificate) — required by
+    // the canonical primitives for keyId verification (D-001).
+    let sender_ed_pub_raw = wrapper.certificate.pubkey()?;
+    let mut buf_pubkey = [0u8; 32];
+    millegrilles_common_rust::hex::decode_to_slice(&sender_ed_pub_raw, &mut buf_pubkey)
+        .map_err(|e| CommonError::String(format!("Invalid sender pubkey hex: {}", e)))?;
+    let sender_ed_verifying = VerifyingKey::from_bytes(&buf_pubkey)
+        .map_err(|e| CommonError::String(format!("Invalid sender pubkey: {}", e)))?;
 
-    // Decrypt the symmetric key using classical ECDH
-    let cle_secrete = decrypt_v2_entry_with_private_key(&entry, x25519_priv_key)?;
+    // Get KeyMaster's private encryption key
+    let enveloppe = config.get_configuration_pki().get_enveloppe_privee();
+
+    // Decrypt with the canonical primitives (D-001). Hybrid entries require
+    // the ML-KEM private key (MLKEMKEYFILE); classical entries use the
+    // KeyMaster's X25519/X448 key only.
+    let cle_secrete = if entry.est_hybride() {
+        let pq = enveloppe.private_post_quantum_encryption_key.as_ref()
+            .ok_or_else(|| CommonError::Str(
+                "V2 entry is hybrid but no ML-KEM private key is configured (MLKEMKEYFILE)"))?;
+        cle_entree::dechiffrer_cle_secrete_v2_hybride(
+            &entry,
+            &enveloppe.private_encryption_key.key,
+            pq.key.as_ref(),
+            &sender_ed_verifying,
+        ).map_err(|e| CommonError::String(format!("V2 hybrid decryption failed: {}", e)))?
+    } else {
+        cle_entree::dechiffrer_cle_secrete_v2(
+            &entry,
+            &enveloppe.private_encryption_key.key,
+            &sender_ed_verifying,
+        ).map_err(|e| CommonError::String(format!("V2 decryption failed: {}", e)))?
+    };
 
     // Re-encrypt with Ksym
     let cle_rechiffree = handler_rechiffrage.encrypt(&cle_secrete)?;
@@ -605,68 +628,6 @@ async fn process_newkeys_v2(
 
     // Do not send response - the CA handles the reply
     Ok(())
-}
-
-/// Decrypt a V2 CleEntreeV2 entry using a classical (X25519/X448) private key.
-fn decrypt_v2_entry_with_private_key(
-    entry: &cle_entree::CleEntreeV2,
-    priv_key: &PrivateKeyEncryptionKey,
-) -> Result<[u8; 32], CommonError> {
-    use millegrilles_common_rust::openssl::pkey::Public;
-    use millegrilles_common_rust::millegrilles_cryptographie::hachages::{HachageCode, hacher_bytes_into};
-
-    // Decode fields
-    let ct = cle_entree::b64url_decode(&entry.ct)?;
-    let eph_pub_raw = cle_entree::b64url_decode(&entry.ephPub)?;
-    let nonce = cle_entree::b64url_decode(&entry.nonce)?;
-
-    if nonce.len() != cle_entree::TAILLE_NONCE {
-        return Err(CommonError::Str("V2 symmetric: invalid nonce length"));
-    }
-
-    // Convert ephAlgo to openssl Id
-    let eph_id = match entry.ephAlgo.as_str() {
-        "x25519" => millegrilles_common_rust::openssl::pkey::Id::X25519,
-        "x448" => millegrilles_common_rust::openssl::pkey::Id::X448,
-        _ => return Err(CommonError::Str("V2 symmetric: unsupported ephAlgo")),
-    };
-
-    // Reconstruct ephemeral public key
-    let eph_pub = PKey::public_key_from_raw_bytes(&eph_pub_raw, eph_id)
-        .map_err(|e| CommonError::String(format!("Invalid ephPub: {}", e)))?;
-
-    // ECDH: derive shared secret
-    let mut deriver = Deriver::new(&priv_key.key)
-        .map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
-    deriver.set_peer(&eph_pub)
-        .map_err(|e| CommonError::String(format!("ECDH set_peer: {}", e)))?;
-    let mut shared = vec![0u8; eph_pub.size()];
-    deriver.derive(&mut shared)
-        .map_err(|e| CommonError::String(format!("ECDH derive: {}", e)))?;
-    shared.truncate(eph_pub.size());
-
-    // Classical KDF: blake2s-256(shared || ephPub) -> chacha_key (nonce is random, D-004).
-    let mut kdf_input = Vec::with_capacity(shared.len() + eph_pub_raw.len());
-    kdf_input.extend_from_slice(&shared);
-    kdf_input.extend_from_slice(&eph_pub_raw);
-    let mut hash = [0u8; 32];
-    hacher_bytes_into(&kdf_input, HachageCode::Blake2s256, &mut hash);
-
-    // Decrypt — nonce is read from entry and used directly (no verification against KDF, D-004).
-    let aead = ChaCha20Poly1305::new_from_slice(&hash)
-        .map_err(|e| CommonError::String(format!("ChaCha20 init: {}", e)))?;
-    let nonce_arr = millegrilles_common_rust::chacha20poly1305::aead::Nonce::<ChaCha20Poly1305>::try_from(nonce.as_slice())
-        .map_err(|_| CommonError::Str("invalid nonce size"))?;
-    let plaintext = aead.decrypt(&nonce_arr, ct.as_ref())
-        .map_err(|e| CommonError::String(format!("ChaCha20 decrypt: {}", e)))?;
-
-    if plaintext.len() != cle_entree::TAILLE_CLE_SECRETE {
-        return Err(CommonError::Str("V2 symmetric: decrypted key wrong length"));
-    }
-
-    let mut out = [0u8; cle_entree::TAILLE_CLE_SECRETE];
-    out.copy_from_slice(&plaintext);
-    Ok(out)
 }
 
 async fn route_instance_command(
