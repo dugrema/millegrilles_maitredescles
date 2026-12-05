@@ -2,8 +2,8 @@ use crate::constants::*;
 use crate::external::crypto::SymmetricEncryptionHandler;
 use crate::models::{CleInterneChiffree, RowClePartition};
 use crate::models::{DocumentCleRechiffrage, RecupererCleCa, ReponseClesNonDechiffrables, RequeteClesNonDechiffrable, RowCleCaOwned, RowCleCaRef};
-use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::{STANDARD_NO_PAD as base64_nopad, URL_SAFE_NO_PAD as base64url_nopad}};
-use millegrilles_common_rust::bson::{Document, doc, Bson, Binary};
+use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as base64_nopad};
+use millegrilles_common_rust::bson::{Document, doc};
 use millegrilles_common_rust::common_messages::ResponseRequestDechiffrageV2Cle;
 use millegrilles_common_rust::constantes::{CHAMP_CREATION, FIELD_BID, FIELD_DATE_PROCESSED, FIELD_PROCESSED, INDEX_BID, INDEX_DATE_PROCESSED, TRANSACTION_CHAMP_ID};
 use millegrilles_common_rust::error::{Error as CommonError, Error};
@@ -434,7 +434,14 @@ pub async fn save_symmetric_key(
 }
 
 pub async fn count_ca_undecipherable_keys(mongo: &dyn MongoDao) -> Result<usize, CommonError> {
-    let filtre = doc! { CHAMP_SYMMETRIC_READY: true };
+    // V1 entries only: V2 entries (keyId-keyed, no signature) carry
+    // symmetric_ready: true at creation but are skipped by fetch_key_batch_db
+    // (undecryptable by the KeyMaster) — counting them would make the batch
+    // flow's progress reporting unreachable (count never decreases).
+    let filtre = doc! {
+        CHAMP_SYMMETRIC_READY: true,
+        "signature": { "$exists": true }
+    };
     let collection = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
     let compte = collection
         .count_documents(filtre)
@@ -613,14 +620,23 @@ pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDec
     while cursor.advance().await? {
         idx += 1;  // Compter toutes les cles pour permettre d'aller chercher la suite dans la prochaine requete.
 
-        // Use dynamic deserialization to handle both V1 (RowCleCaRef) and V2 (flat) schemas.
-        // V2 entries (TransactionCleV3) don't have a symmetric_ready field since they're
-        // encrypted by KeyMaster immediately during V2 dispatch.
+        // Dynamic deserialization: V1 entries (cle_id + SignatureDomaines) are
+        // converted to RecupererCleCa; V2 entries are skipped (see below).
         let doc: Document = cursor.deserialize_current()?;
         let symmetric_ready: Option<bool> = doc.get("symmetric_ready")
             .and_then(|v| v.as_bool());
 
         if Some(true) == symmetric_ready {
+            // Skip V2 entries (keyId present, no SignatureDomaines): they cannot
+            // be represented as RecupererCleCa, and their ct (backup_ct) is
+            // encrypted to the backup key — undecryptable by the KeyMaster.
+            // V2 entries carry symmetric_ready: true at creation (D-017.8.3),
+            // so without this skip the RowCleCaOwned deserialization below
+            // fails on the missing signature field and breaks the whole batch.
+            // Same skip pattern as symmetric.rs::decrypt_symmetric_keys_from_ca.
+            if doc.contains_key("keyId") && !doc.contains_key("signature") {
+                continue;
+            }
             // V1 entry — deserialize as RowCleCaOwned for conversion.
             let current_key: RowCleCaOwned = bson::deserialize_from_document(doc.clone())?;
             date_creation = Some(current_key.date_creation.clone());
@@ -727,32 +743,4 @@ where M: MongoDaoTyped
     info!("Migration: new hybrid config entry saved");
 
     Ok(())
-}
-
-/// Fetch a V2 key entry from `ca_cles` by `keyId`.
-///
-/// Returns the V2 entry fields as a flat document. Uses `bson::Document` since
-/// V2 entries have a different schema than `RowCleCaRef` (V1).
-pub async fn fetch_cle_v2_by_key_id(
-    mongo: &MongoDaoImpl,
-    key_id: &str,
-) -> Result<Option<Document>, CommonError> {
-    let collection = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
-    // V3 entries store keyId as BinData (§6.5). Query by the raw bytes.
-    // Legacy V2 entries still use keyId as string — try binary first, fall back to string.
-    let key_id_bytes = base64url_nopad.decode(key_id).unwrap_or_default();
-    // `Binary::from_base64` expects standard base64 (with padding) — keyIds
-    // contain base64url characters (`-`, `_`) that the standard decoder rejects.
-    use millegrilles_common_rust::base64::engine::general_purpose::STANDARD as base64_std;
-    let binary_key = match bson::Binary::from_base64(base64_std.encode(&key_id_bytes), None) {
-        Ok(b) => b,
-        Err(_) => return Err(CommonError::Str("Failed to create binary key for query")),
-    };
-    let doc = collection.find_one(doc! {"keyId": Bson::Binary(binary_key)}).await?;
-    if doc.is_some() {
-        return Ok(doc);
-    }
-    // Fall back to string query for legacy V2 entries
-    collection.find_one(doc! {"keyId": key_id}).await
-        .map_err(|e| CommonError::String(format!("Failed to query legacy entry: {}", e)))
 }

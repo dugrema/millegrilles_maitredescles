@@ -1,10 +1,10 @@
 use crate::constants::*;
 use crate::external::backup_key::{ClePubliqueBackup, recuperer_cle_publique_backup};
-use crate::external::mongo::{check_ca_keys_undecipherable_flag, check_key_exists, count_ca_undecipherable_keys, create_index_mongodb_ca, fetch_cle_v2_by_key_id, fetch_key_batch_db, reset_ca_undecipherable_flag};
+use crate::external::mongo::{check_ca_keys_undecipherable_flag, check_key_exists, count_ca_undecipherable_keys, create_index_mongodb_ca, fetch_key_batch_db, reset_ca_undecipherable_flag};
 use crate::external::mq::{QUEUE_CA_BACKUP, QUEUE_CA_NEWKEYS, QUEUE_CA_REQUESTS, QUEUE_CA_TICKER, init_ca_queues};
 use crate::flow::maintenance::validate_ticker;
 use crate::flow::transactions::KeyMasterTransactionService;
-use crate::models::{RecupererCleV2, RequeteClesNonDechiffrable, RequeteRecupererCleV2, TransactionCleV2, TransactionCleV3, UndecipherableKeyCountResponse};
+use crate::models::{RequeteClesNonDechiffrable, TransactionCleV2, TransactionCleV3, UndecipherableKeyCountResponse};
 use millegrilles_common_rust::certificats::VerificateurPermissions;
 use millegrilles_common_rust::chiffrage_cle::CommandeAjouterCleDomaine;
 use millegrilles_common_rust::chrono::{Datelike, Timelike, Utc, Weekday};
@@ -27,9 +27,7 @@ use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFaca
 use millegrilles_common_rust::v3::impls::backup_restorer::RestorationState;
 use millegrilles_common_rust::v3::impls::messaging_service::MessagingServiceImpl;
 use millegrilles_common_rust::v3::{BackupService, PresenceService};
-use millegrilles_common_rust::{bson, serde_json, tokio};
-use millegrilles_common_rust::base64::engine::general_purpose::URL_SAFE_NO_PAD as base64url_nopad;
-use millegrilles_common_rust::base64::Engine;
+use millegrilles_common_rust::{serde_json, tokio};
 use millegrilles_common_rust::common_messages::BackupEvent;
 use millegrilles_common_rust::v3::models::{BackupPrivateKeys, ErrorMessage};
 use std::sync::Arc;
@@ -426,16 +424,14 @@ async fn process_newkeys_v2<M>(
     let backup = recuperer_cle_publique_backup(outbound).await?;
     let (backup_ct, backup_key_id) = generer_backup_ct(&cle_secrete, &backup)?;
 
-    // Build TransactionCleV3
+    // Build TransactionCleV3 — the long-term persistence record. It carries
+    // ONLY backup-key-wrapped material: the client's X25519-wrapped `ct` and
+    // ephemeral fields were consumed at dispatch (decrypted above, re-wrapped
+    // below) and are deliberately NOT persisted — the KeyMaster X25519 key is
+    // ephemeral and must not become a persistence dependency (X25519 audit).
     let transaction_v3 = TransactionCleV3 {
         key_id: command.key_id.clone(),
         domaines: command.domaines.clone(),
-        ct: command.ct.clone(),
-        eph_pub: command.eph_pub.clone(),
-        eph_algo: command.eph_algo.clone(),
-        nonce: command.nonce.clone(),
-        pqc_pub: command.pqc_pub.clone(),
-        pqc_algo: command.pqc_algo.clone(),
         backup_key_id,
         backup_ct,
         sender_idmg: wrapper.certificate.get_common_name()
@@ -527,7 +523,6 @@ async fn process_requests(
     match action.as_str() {
         REQUETE_COMPTER_CLES_NON_DECHIFFRABLES => request_count_undecipherable_keys(outbound, mongo, wrapper).await,
         REQUETE_CLES_NON_DECHIFFRABLES_V2 => request_fetch_key_batch(outbound, mongo, wrapper).await,
-        REQUETEROUPTE_CLE_V2 => request_recuperer_cle_v2(outbound, mongo, wrapper).await,
         _ => {
             warn!("process_requests (CA) Unsupported action type: {}", action);
             Err(CommonError::Str("Bad message, unsupported action type"))
@@ -659,131 +654,5 @@ async fn trigger_complete_backup(
             outbound.respond(wrapper.delivery_info, response).await.ok();
             Err(e)
         }
-    }
-}
-
-/// V2 key retrieval handler — client asks CA for a key by `keyId`.
-///
-/// Returns the V2 key entry fields stored in `ca_cles`, including the
-/// backup-wrapped `ct` that the client forwards to the symmetric service.
-async fn request_recuperer_cle_v2(
-    outbound: &MessageOutboundFacade,
-    mongo: &MongoDaoImpl,
-    wrapper: MessageValidated,
-) -> Result<(), CommonError> {
-    let request: RequeteRecupererCleV2 = wrapper.message.deserialize()?;
-
-    // Fetch the V2 entry by keyId from ca_cles
-    let doc = fetch_cle_v2_by_key_id(mongo, &request.key_id).await?;
-    let entry = match doc {
-        Some(d) => d,
-        None => {
-            warn!("Key not found: keyId={}", request.key_id);
-            let response = ErrorMessage {
-                ok: false, code: Some(404),
-                err: Some(format!("Key not found: {}", request.key_id)),
-            };
-            return outbound.respond(wrapper.delivery_info, response).await;
-        }
-    };
-
-    // Manually extract fields from the document, handling both string (legacy V2)
-    // and binary (V3 §6.5) storage formats.
-    let response = extract_cle_v2_response(&entry);
-
-    outbound.respond(wrapper.delivery_info, serde_json::to_value(&response)?).await
-}
-
-/// Extract a `RecupererCleV2` response from a MongoDB document.
-///
-/// Handles both legacy string fields and new V3 binary (BinData) fields (§6.5).
-fn extract_cle_v2_response(doc: &bson::Document) -> RecupererCleV2 {
-    use millegrilles_common_rust::bson::Bson;
-
-    let key_id = doc.get("keyId")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let domaines = doc.get("domaines")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
-        .unwrap_or_default();
-
-    let ct = doc.get("ct")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let eph_pub = doc.get("ephPub")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let eph_algo = doc.get("ephAlgo")
-        .and_then(|v| v.as_str())
-        .unwrap_or("x25519")
-        .to_string();
-
-    let nonce = doc.get("nonce")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let pqc_pub = doc.get("pqcPub")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        });
-
-    let pqc_algo = doc.get("pqcAlgo")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-
-    let backup_key_id = doc.get("backupKeyId")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    // senderIdmg is always a string
-    let sender_idmg = doc.get("senderIdmg")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    // senderEdPub may be string (legacy) or binary (V3 §6.5)
-    let sender_ed_pub = doc.get("senderEdPub")
-        .and_then(|v| match v {
-            Bson::Binary(b) => Some(base64url_nopad.encode(&b.bytes)),
-            Bson::String(s) => Some(s.clone()),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    RecupererCleV2 {
-        key_id,
-        domaines,
-        ct,
-        eph_pub,
-        eph_algo,
-        nonce,
-        pqc_pub,
-        pqc_algo,
-        backup_key_id,
-        sender_idmg,
-        sender_ed_pub,
     }
 }

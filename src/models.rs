@@ -231,8 +231,12 @@ pub struct TransactionCleV2 {
 /// Transaction de sauvegarde de cle CA version 3 (V2 key-entry, D-017.1).
 ///
 /// Flat data container — no `SignatureDomaines` wrapper, no blob serialization.
-/// Stores all V2 key entry fields as individual flat fields, preserving everything
-/// the CA needs to recreate a `ca_cles` entry on restore.
+/// This is the **long-term persistence record** (redo-log / backup files), so
+/// it carries **only backup-key-wrapped material** — never the client's
+/// KeyMaster-facing `ct` nor the client's ephemeral fields. The client's
+/// X25519-wrapped `ct` is consumed at dispatch (decrypted in-memory, then
+/// re-wrapped); persisting it would create a permanent dependency on the
+/// KeyMaster's X25519 key, which is ephemeral and will be rotated.
 ///
 /// **Backup fields are created by the CA server-side.** The client has NO access
 /// to backup keys (not even the public component) — this is backend need-to-know.
@@ -240,9 +244,10 @@ pub struct TransactionCleV2 {
 /// 1. Derives `backup_key_id` from its own backup key's public key
 ///    (BLAKE2s-256 → 16 bytes → base64url)
 /// 2. Encrypts the symmetric key with the backup key → produces `backup_ct`
+///    (a self-contained `EntreeBackupV1` blob — carries its own ephemeral
+///    X448 pub, ML-KEM encapsulation and nonce)
 /// 3. Stores both in the transaction and `ca_cles`
 ///
-/// `ct` = client's original KeyMaster-facing encrypted payload (for symmetric service)
 /// `backup_ct` = CA-generated backup-wrapped payload (stored in `ca_cles.ct`)
 ///
 /// `senderIdmg` and `senderEdPub` come from the validated sender certificate,
@@ -253,20 +258,6 @@ pub struct TransactionCleV3 {
     pub key_id: String,
     /// Domains the key grants access to.
     pub domaines: Vec<String>,
-    /// Client's original KeyMaster-facing encrypted payload (for symmetric service).
-    pub ct: String,
-    /// Classical ephemeral public key (base64url).
-    pub eph_pub: String,
-    /// Classical KEM algorithm: "x25519" or "x448".
-    pub eph_algo: String,
-    /// ChaCha20-Poly1305 nonce (base64url, 16 chars for 12 bytes).
-    pub nonce: String,
-    /// Hybrid-only: base64url ML-KEM ciphertext.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_pub: Option<String>,
-    /// Hybrid-only: "mlkem-512" | "mlkem-768" | "mlkem-1024".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_algo: Option<String>,
     /// CA-generated: identifies which backup key was used (§6.2.6).
     /// Derived from backup key's public key: `base64url(first 16 bytes of BLAKE2s-256(pubKey))`.
     pub backup_key_id: String,
@@ -334,48 +325,6 @@ pub struct ReponseClesNonDechiffrables {
     #[serde(default, skip_serializing_if="Option::is_none", with="optionepochseconds")]
     pub date_creation_max: Option<DateTime<Utc>>,
     pub idx: u64,
-}
-
-/// V2 key retrieval request — client asks CA for a key by `keyId`.
-/// The CA returns the backup-wrapped `ct` which the client forwards
-/// to the symmetric service for decryption (§6.2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RequeteRecupererCleV2 {
-    /// Key identifier — the Ed25519 signature base64url (86 chars).
-    pub key_id: String,
-}
-
-/// V2 key retrieval response — returns all V2 key entry fields
-/// stored in `ca_cles` (backup-wrapped `ct`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RecupererCleV2 {
-    /// Key identifier (§4.5).
-    pub key_id: String,
-    /// Domains the key grants access to.
-    pub domaines: Vec<String>,
-    /// Backup-wrapped payload (stored in `ca_cles.ct`). The client
-    /// forwards this to the symmetric service for decryption.
-    pub ct: String,
-    /// Classical ephemeral public key (base64url).
-    pub eph_pub: String,
-    /// Classical KEM algorithm: "x25519" or "x448".
-    pub eph_algo: String,
-    /// ChaCha20-Poly1305 nonce (base64url, 16 chars for 12 bytes).
-    pub nonce: String,
-    /// Hybrid-only: base64url ML-KEM ciphertext.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_pub: Option<String>,
-    /// Hybrid-only: "mlkem-512" | "mlkem-768" | "mlkem-1024".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pqc_algo: Option<String>,
-    /// Backup key identifier (§6.2.6).
-    pub backup_key_id: String,
-    /// Sender's domain (from certificate).
-    pub sender_idmg: String,
-    /// Sender's Ed25519 public key (from certificate).
-    pub sender_ed_pub: String,
 }
 
 #[derive(Clone, Deserialize)]

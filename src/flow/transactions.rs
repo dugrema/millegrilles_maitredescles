@@ -122,8 +122,8 @@ async fn save_new_key(
 /// V2 key-entry transaction handler (D-017.1).
 ///
 /// Deserializes a `TransactionCleV3` document and writes it to `ca_cles`.
-/// The `ca_cles` entry uses `key_id` as the primary key and stores all flat V2
-/// fields per the design (§6.3).
+/// The `ca_cles` entry uses `key_id` as the primary key and stores the
+/// backup-wrapped payload only (§6.3) — no client-side ephemeral material.
 async fn save_new_key_v3(
     mongo: &dyn MongoDao,
     wrapper: TransactionWrapper,
@@ -145,20 +145,14 @@ async fn save_new_key_v3(
     doc.insert("domaines", Bson::Array(
         transaction.domaines.iter().map(|d| Bson::String(d.clone())).collect()
     ));
-    doc.insert("ephPub", bytes_to_bson_binary(&b64url_to_bytes(&transaction.eph_pub)));
-    doc.insert("ephAlgo", Bson::String(transaction.eph_algo.clone()));
-    doc.insert("nonce", bytes_to_bson_binary(&b64url_to_bytes(&transaction.nonce)));
-    // ca_cles stores the backup-wrapped payload (backup_ct), not the client's
-    // original ct which goes to the symmetric service only (§6.2.6).
-    // backup_ct is the JSON serialization of EntreeBackupV1 — stored as a
-    // string (self-describing), not as base64url binary.
+    // ca_cles stores the backup-wrapped payload (backup_ct) only — the client's
+    // original X25519-wrapped ct and ephemeral fields were consumed at dispatch
+    // and are deliberately NOT persisted (X25519 audit: the KeyMaster X25519
+    // key is ephemeral and must not become a persistence dependency).
+    // backup_ct is the JSON serialization of EntreeBackupV1 — self-contained
+    // (carries its own eph pub, ML-KEM encapsulation and nonce), stored as a
+    // string, not as base64url binary.
     doc.insert("ct", Bson::String(transaction.backup_ct.clone()));
-    if let Some(ref pqc_pub) = transaction.pqc_pub {
-        doc.insert("pqcPub", bytes_to_bson_binary(&b64url_to_bytes(pqc_pub)));
-    }
-    if let Some(ref pqc_algo) = transaction.pqc_algo {
-        doc.insert("pqcAlgo", Bson::String(pqc_algo.clone()));
-    }
     doc.insert("backupKeyId", Bson::String(transaction.backup_key_id.clone()));
     doc.insert("senderIdmg", Bson::String(transaction.sender_idmg.clone()));
     doc.insert("senderEdPub", bytes_to_bson_binary(&b64url_to_bytes(&transaction.sender_ed_pub)));

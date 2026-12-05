@@ -78,7 +78,6 @@ pub const NOM_Q_CA_TRIGGERS: &str = "MaitreDesCles/CA/triggers";
 pub const REQUETE_CLES_NON_DECHIFFRABLES: &str = "clesNonDechiffrables";
 pub const REQUETE_CLES_NON_DECHIFFRABLES_V2: &str = "clesNonDechiffrablesV2";
 pub const REQUETE_COMPTER_CLES_NON_DECHIFFRABLES: &str = "compterClesNonDechiffrables";
-pub const REQUETEROUPTE_CLE_V2: &str = "recupererCleV2";
 pub const COMMANDE_RESET_NON_DECHIFFRABLE: &str = "resetNonDechiffrable";
 
 pub const NOM_COLLECTION_TRANSACTIONS_CA: &str = "MaitreDesCles/CA/redolog";
