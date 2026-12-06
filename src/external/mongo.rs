@@ -314,12 +314,23 @@ pub async fn get_symmetric_ca_key<M>(
 ///
 /// New systems: generates X448+ML-KEM-1024 hybrid key (D-017.6).
 /// Existing systems: loads legacy (32-byte) key or hybrid key based on stored format.
+///
+/// `force_fresh` (--noresume, D-030): ignore any stored key, delete the existing Ksym
+/// config entries (CA + local) and generate a brand-new X448+ML-KEM-1024 hybrid key.
+/// Doubles as a security refresh — a compromised database never retains the ability to
+/// decrypt after a noresume restore.
 pub async fn prepare_symmetric_key<M>(
     mongo: &M,
     private_key: &EnveloppePrivee,
-    decryption: &SymmetricEncryptionHandler
+    decryption: &SymmetricEncryptionHandler,
+    force_fresh: bool
 ) -> Result<(), CommonError> where M: MongoDaoTyped {
     let instance_id = private_key.enveloppe_pub.get_common_name()?;
+
+    if force_fresh {
+        info!("prepare_symmetric_key: --noresume — discarding the existing Ksym and generating a fresh X448+ML-KEM-1024 hybrid key (security refresh)");
+        return generer_nouvelle_cle_symmetrique_hybride(mongo, private_key, decryption, instance_id.as_str()).await;
+    }
 
     let collection =
         mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_CONFIGURATION)?;
@@ -351,37 +362,63 @@ pub async fn prepare_symmetric_key<M>(
             }
 
             info!("No CA decryption key found, this is a new system. Initializing new KeyMaster symmetric key (X448+ML-KEM-1024 hybrid).");
-
-            // Generate hybrid key (D-017.6)
-            decryption.generate_new_hybrid_key()?;
-
-            // Prepare hybrid MongoDB entries
-            let ca_pub = private_key.enveloppe_ca.certificat.public_key()?;
-            let (ca_entry, local_entry) = decryption.prepare_hybrid_config_entries(&ca_pub)?;
-
-            debug!("Encrypted hybrid key\nCA : {} (hybrid)\ninstance_id {} : {} (hybrid)",
-                ca_entry.cle, instance_id, local_entry.cle
-            );
-
-            // Save the keys
-            let mut keys = Vec::new();
-            keys.push(ca_entry);
-            keys.push(local_entry);
-
-            // Save keys using a session
-            let mut session = mongo.get_session().await?;
-            session.start_transaction().await?;
-            match save_symmetric_decryption_keys(mongo, Some(&mut session), keys).await {
-                Ok(()) => session.commit_transaction().await?,
-                Err(e) => {
-                    error!("prepare_symmetric_key Error saving keys: {:?}", e);
-                    session.abort_transaction().await?;
-                }
-            }
-
-            Ok(())
+            generer_nouvelle_cle_symmetrique_hybride(mongo, private_key, decryption, instance_id.as_str()).await
         }
     }
+}
+
+/// Generate a fresh X448+ML-KEM-1024 hybrid Ksym key, REPLACING any existing Ksym config
+/// entries (CA + local for this instance). Used for the virgin bootstrap and for the
+/// `--noresume` re-bootstrap (D-030), where a brand-new key is mandatory.
+///
+/// The old entries are deleted and the new ones inserted **in the same transaction**, so a
+/// save failure rolls the delete back (the previous key stays intact) and the new key can
+/// never duplicate stale rows that a later `find_one` might load.
+async fn generer_nouvelle_cle_symmetrique_hybride<M>(
+    mongo: &M,
+    private_key: &EnveloppePrivee,
+    decryption: &SymmetricEncryptionHandler,
+    instance_id: &str,
+) -> Result<(), CommonError> where M: MongoDaoTyped {
+    // Generate hybrid key (D-017.6)
+    decryption.generate_new_hybrid_key()?;
+
+    // Prepare hybrid MongoDB entries
+    let ca_pub = private_key.enveloppe_ca.certificat.public_key()?;
+    let (ca_entry, local_entry) = decryption.prepare_hybrid_config_entries(&ca_pub)?;
+
+    debug!("Encrypted hybrid key\nCA : {} (hybrid)\ninstance_id {} : {} (hybrid)",
+        ca_entry.cle, instance_id, local_entry.cle
+    );
+
+    // Delete old + insert new atomically (single transaction)
+    let mut session = mongo.get_session().await?;
+    session.start_transaction().await?;
+
+    let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+
+    // Delete existing Ksym config entries (CA + this instance's local rows, any fingerprint)
+    let filtre = doc!{
+        "$or": vec![
+            doc!{ "type": KEY_CA },
+            doc!{ "type": KEY_LOCAL, "instance_id": instance_id },
+        ]
+    };
+    if let Err(e) = collection.delete_many(filtre).session(&mut session).await {
+        error!("prepare_symmetric_key Error deleting old Ksym entries: {:?}", e);
+        session.abort_transaction().await?;
+        return Err(CommonError::String(format!("Ksym delete failed: {:?}", e)));
+    }
+
+    match save_symmetric_decryption_keys(mongo, Some(&mut session), vec![ca_entry, local_entry]).await {
+        Ok(()) => session.commit_transaction().await?,
+        Err(e) => {
+            error!("prepare_symmetric_key Error saving keys: {:?}", e);
+            session.abort_transaction().await?;
+        }
+    }
+
+    Ok(())
 }
 
 /// Save a new symmetric key

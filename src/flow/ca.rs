@@ -352,6 +352,14 @@ async fn process_newkeys<M>(
         }
         _ => {
             // V1 legacy path
+            if v2_only_mode() {
+                // D-028: V1 registration is rejected in V2-only mode (fail closed).
+                // The CA is the service that replies to the client; `ajouterCleDomainesV2`
+                // is the only accepted registration path. V1 read/decrypt/repair flows
+                // remain available for the migration window (decision D-a).
+                warn!("process_newkeys: rejecting V1 key registration (V2-only mode)");
+                return outbound.respond(delivery_info, ErrorMessage::err_code(410, "Obsolete")).await;
+            }
             let command: CommandeAjouterCleDomaine = wrapper.message.deserialize()?;
             let signature = command.signature;
 

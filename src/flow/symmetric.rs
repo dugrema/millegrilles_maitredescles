@@ -369,6 +369,17 @@ async fn decrypt_keys_v2<M>(
         Err(ErreurPermissionRechiffrage::Error(e)) => return Err(e)
     };
 
+    // D-029: in V2-only mode the encrypted reply must use the X-Key path. When the
+    // re-encryption certificate carries no X-Key extension (OID 1.2.3.4.7), refuse with
+    // 401 instead of falling back to the legacy Ed→X wrap (D-026). The fallback stays
+    // available for other domains until they cut over; this gate is KeyMaster-local.
+    if v2_only_mode() && certificat.get_x_key()?.is_none() {
+        warn!("decrypt_keys_v2: refusing dechiffrage — re-encryption certificate has no X-Key (V2-only mode)");
+        let access_denied = KeyDecryptionRefused { ok: false, code: Some(401), err: Some("Access denied: X-Key required".to_string()), acces: None };
+        outbound.respond(delivery_info, access_denied).await?;
+        return Err(CommonError::Str("Access denied: re-encryption certificate has no X-Key (V2-only mode)"));
+    }
+
     // Support old key request format to recover key_ids
     let requested_key_ids = match requete.cle_ids {
         Some(inner) => inner,
@@ -449,16 +460,20 @@ async fn check_key_decryption_request(
 }
 
 /// Tasks to run once on initialisation
+///
+/// `force_fresh_ksym` (--restore --noresume, D-030): generate a brand-new hybrid Ksym key
+/// instead of loading the stored one (security refresh + guarantees the hybrid key).
 pub async fn symmetric_init_tasks(
     config: &dyn ConfigService,
     mongo: &MongoDaoImpl,
     outbound: &MessageOutboundFacade,
-    decryption: &SymmetricEncryptionHandler
+    decryption: &SymmetricEncryptionHandler,
+    force_fresh_ksym: bool
 ) {
     // Try to load decryption key from mongo
     let enveloppe_privee = config.get_configuration_pki().get_enveloppe_privee();
 
-    match prepare_symmetric_key(mongo, enveloppe_privee.as_ref(), decryption).await {
+    match prepare_symmetric_key(mongo, enveloppe_privee.as_ref(), decryption, force_fresh_ksym).await {
         Ok(()) => {
             if let Err(e) = emit_certificate(&outbound, &decryption).await {
                 error!("Error on initial emission of certificate : {:?}", e);
@@ -561,6 +576,13 @@ async fn process_newkeys(
         }
         _ => {
             // V1 legacy path
+            if v2_only_mode() {
+                // D-028: V1 keys are not stored in V2-only mode. The CA service rejects the
+                // registration with 410 (this service does not reply — "the CA handles the
+                // reply"), so we simply skip storing to keep both stores consistent.
+                warn!("process_newkeys (sym): ignoring V1 key registration (V2-only mode)");
+                return Ok(());
+            }
             let command: CommandeAjouterCleDomaine = wrapper.message.deserialize()?;
             let enveloppe_signature = config.get_configuration_pki().get_enveloppe_privee();
             let cle_secrete = command.get_cle_secrete(enveloppe_signature.as_ref())?;

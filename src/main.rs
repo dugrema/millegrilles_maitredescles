@@ -49,11 +49,15 @@ async fn main() {
         }
     };
 
+    // --noresume only takes effect together with --restore: a fresh Ksym key is
+    // generated during a noresume restoration (D-030). Gating on both flags keeps a
+    // stray --noresume in normal mode from rotating the live Ksym on every start.
     init_tasks(
         context.config.as_ref(),
         context.mongo.as_ref(),
         context.outbound.as_ref(),
         context.decryption.as_ref(),
+        cli.restore && cli.noresume,
     ).await;
 
     tokio::select! {
@@ -85,9 +89,9 @@ fn init_resources() {
 }
 
 /// This runs once on startup after all the wiring is done and threads are started
-async fn init_tasks(config: &dyn ConfigService, mongo: &MongoDaoImpl, outbound: &MessageOutboundFacade, decryption: &SymmetricEncryptionHandler) {
+async fn init_tasks(config: &dyn ConfigService, mongo: &MongoDaoImpl, outbound: &MessageOutboundFacade, decryption: &SymmetricEncryptionHandler, force_fresh_ksym: bool) {
     // Initial tasks to run once for the symmetric keymaster
-    symmetric_init_tasks(config, mongo, outbound, decryption).await;
+    symmetric_init_tasks(config, mongo, outbound, decryption, force_fresh_ksym).await;
 
     // Wait for queues to emit initial domain presence
     match outbound.wait_ready(Some(5_000)).await {
