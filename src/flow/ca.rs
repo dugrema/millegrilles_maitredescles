@@ -402,7 +402,7 @@ async fn process_newkeys_v2<M>(
         &sender_ed_verifying,
         &command.key_id,
         &command.domaines,
-        &cle_entree::b64url_decode(&command.eph_pub)?,
+        &cle_entree::b64url_decode(&command.enc_pub)?,
     ).map_err(|e| CommonError::String(format!("V2 keyId verification failed: {}", e)))?;
 
     // Check if key already exists
