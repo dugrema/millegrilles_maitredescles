@@ -19,6 +19,7 @@ CERTFILE=/var/opt/millegrilles/secrets/pki.maitredescles.cert
 KEYFILE=/var/opt/millegrilles/secrets/pki.maitredescles.cle
 X25519KEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
 MG_MAITREDESCLES_MODE=CA_partition
+MG_MAITREDESCLES_V2_ONLY=1
 MG_MONGO_HOST=localhost
 MG_MQ_HOST=localhost
 MG_REDIS_PASSWORD_FILE=/var/opt/millegrilles/secrets/passwd.redis.txt

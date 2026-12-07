@@ -33,6 +33,7 @@ services:
       - MG_REDIS_PASSWORD_FILE=/run/secrets/redis.txt
       - RUST_LOG=warn,millegrilles_common_rust=info
       - MG_MAITREDESCLES_MODE=CA_partition
+      - MG_MAITREDESCLES_V2_ONLY=1
     volumes:
       - ${MILLEGRILLES_ROOT}/var/backup/domains:/var/opt/millegrilles/archives
     deploy:
