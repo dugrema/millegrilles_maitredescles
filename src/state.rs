@@ -1,5 +1,5 @@
 use crate::Cli;
-use crate::constants::NOM_COLLECTION_CA_CLES;
+use crate::constants::{NOM_COLLECTION_CA_CLES, NOM_COLLECTION_SYMMETRIQUE_CLES};
 use crate::external::crypto::SymmetricEncryptionHandler;
 use crate::flow::ca::MaitreDesClesCAServiceImpl;
 use crate::flow::symmetric::MaitreDesClesSymmetricServiceImpl;
@@ -84,8 +84,14 @@ impl AppContext {
         let filehost = Arc::new(FilehostServiceImpl::new(config.clone(), format.clone(), outbound.clone()));
 
         // List data tables (excluding redolog and tracking). They get truncated on restore (when not resuming).
+        // symmetric_cles is included: on a --noresume re-bootstrap the Ksym is regenerated
+        // fresh (D-030), so any surviving rows would be ciphertext under a dead key —
+        // misleading, and a duplicate-key hazard for the V1 repair path
+        // (decrypt_symmetric_keys_from_ca uses insert_many, not upsert). The repair + refill
+        // steps rebuild the whole table from ca_cles under the fresh key.
         let data_tables = vec![
             NOM_COLLECTION_CA_CLES.to_string(),
+            NOM_COLLECTION_SYMMETRIQUE_CLES.to_string(),
         ];
         let backup = Arc::new(DomainBackupServiceImpl::new(
             config.clone(),

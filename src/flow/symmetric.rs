@@ -237,12 +237,18 @@ impl MaitreDesClesSymmetricServiceImpl {
             }
         }
 
-        // Since this may be a complete CA restoration, check all known symmetric keys and mark
-        // them as OK against the CA table.
-        check_ca_keys_undecipherable_flag(self.mongo.as_ref()).await?;
-
         // Re-encrypt remaining undecipherable keys
         decrypt_symmetric_keys_from_ca(self.mongo.as_ref(), self.decryption.as_ref(), master_key).await?;
+
+        // Since this may be a complete CA restoration, check all known symmetric keys and mark
+        // them as OK against the CA table. This must run AFTER decrypt_symmetric_keys_from_ca:
+        // that function leaves the repaired entries at symmetric_ready: false
+        // (set_ca_batch_decipherable), and on a rebuild the reconciliation would be a no-op
+        // before the repair (symmetric_cles was truncated and is still empty). Running it here
+        // sets the rebuilt V1 keys to true immediately instead of waiting for the first
+        // 3-hourly ticker reconciliation (ticker_job_ca) — the restore process exits before
+        // any ticker fires.
+        check_ca_keys_undecipherable_flag(self.mongo.as_ref()).await?;
 
         Ok(())
     }
