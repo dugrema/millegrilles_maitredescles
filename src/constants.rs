@@ -42,7 +42,9 @@ pub const REQUEST_KEYS_FOR_CA: &str = "requestKeysForCa";
 
 // pub const COMMANDE_SAUVEGARDER_CLE: &str = "sauvegarderCle";
 pub const COMMANDE_CONFIRMER_CLES_SUR_CA: &str = "confirmerClesSurCa";
-pub const COMMANDE_CLE_SYMMETRIQUE: &str = "cleSymmetrique";
+// COMMANDE_CLE_SYMMETRIQUE ("cleSymmetrique") supprimé — structfix issue 9:
+// médiation Coup D'Oeil cryptographiquement impossible (entrée CA wrappée
+// pour la cle de backup système, DB doc §1.2, D-035).
 pub const COMMAND_CERTIFICATE_ROTATION: &str = "rotationCertificat";
 
 pub const TRANSACTION_CLE: &str = "cle";
@@ -53,7 +55,7 @@ pub const CHAMP_NONCE_SYMMETRIQUE: &str = "nonce_symmetrique";
 // pub const EVENEMENT_RESET_CLES_NON_DECHIFFRABLES: &str = "resetClesNonDechiffrables";
 pub const EVENEMENT_CLES_MANQUANTES_PARTITION: &str = "clesManquantesPartition";
 pub const EVENEMENT_CLE_RECUE_PARTITION: &str = "cleRecuePartition";
-pub const EVENEMENT_DEMANDE_CLE_SYMMETRIQUE: &str = "demandeCleSymmetrique";
+// EVENEMENT_DEMANDE_CLE_SYMMETRIQUE supprimé — structfix issue 9 (D-035).
 pub const COMMANDE_VERIFIER_CLE_SYMMETRIQUE: &str = "verifierCleSymmetrique";
 pub const CHAMP_HACHAGE_BYTES: &str = "hachage_bytes";
 pub const CHAMP_DOMAINE: &str = "domaine";
@@ -86,7 +88,8 @@ pub const COMMAND_REPAIR_SYMMETRIC_KEY: &str = "repairSymmetricKey";
 
 pub const COMMANDE_RECHIFFRER_BATCH: &str = "rechiffrerBatch";
 
-pub const COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE: &str = "migrerCleSymmetriqueHybride";
+// COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE supprimé — structfix issue 9:
+// le Ksym est toujours hybride (D-017.6), rien à migrer (D-035).
 
 pub const INDEX_RECHIFFRAGE_PK: &str = "fingerprint_pk";
 pub const INDEX_CONFIRMATION_CA: &str = "confirmation_ca";

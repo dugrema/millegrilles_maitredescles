@@ -577,47 +577,51 @@ impl RowCleCaV2 {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Document `MaitreDesCles/configuration` (DB doc §1.2, issue 9) — format
+/// plat version 2: wrap classique vers la cle X du destinataire (`enc_key` /
+/// `enc_algo`) + chemin PQC (`pqc_key` / `pqc_algo`), matériel binaire en
+/// **BinData** (aucun encodage string).
+///
+/// Les champs legacy `cle` (wrap Ed25519 — dual-use banni) et `cle_hybride`
+/// sont supprimés; rien à migrer (rupture propre V2-only, dev1 reconstruit
+/// d'zero). Le champ `version` explicite remplace `KeyGenerationVersion`
+/// (en mémoire) et le sniffage par présence de `cle_hybride` (DB doc §1.4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocumentCleRechiffrage {
     #[serde(rename="type")]
     pub type_: String,
     pub instance_id: String,
     pub fingerprint: Option<String>,
-    pub cle: String,
-
-    /// Hybrid Ksym storage (D-017.6): ML-KEM encapsulated payload for defense-in-depth.
-    /// When present, `cle_ed25519` must also be present (dual-path decryption).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cle_hybride: Option<DocumentCleRechiffrageHybride>,
+    /// Marqueur de format — `2` pour le format plat hybride (DB doc §1.4).
+    pub version: i32,
+    /// Wrap classique du Ksym sérialisé — BinData, format compacté
+    /// `[eph_pub][nonce: 24][ct+tag]` (`chiffrer_asymmetrique_x_large`).
+    #[serde(with = "bin_data::required")]
+    pub enc_key: Vec<u8>,
+    /// Identifiant de l'algorithme classique — estampillé depuis la cle du
+    /// destinataire (`"x25519"` entrée locale X-Key, `"x448"` cle de backup
+    /// système pour l'entrée CA). Swappable (DB doc §1.2).
+    pub enc_algo: String,
+    /// Chemin PQC — encapsulation ML-KEM (liaison d'intégrité).
+    #[serde(rename = "pqc_key")]
+    pub pqc_key: PqcKsymWrap,
+    /// Identifiant de l'algorithme PQC (p.ex. `"mlkem-1024"`).
+    pub pqc_algo: String,
 }
 
-/// Hybrid Ksym storage document — Ed25519/X25519 + ML-KEM dual-path encryption (D-017.6).
+/// Matériel du chemin PQC (DB doc §1.2) — encapsulation ML-KEM.
 ///
-/// The serialized Ksym key is protected by two independent paths:
-/// 1. Classical: encrypted with Ed25519 (CA) or X25519 (local) public key
-/// 2. PQC: encapsulated with ML-KEM-1024 public key
-///
-/// Both paths must recover the same plaintext for integrity verification.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct DocumentCleRechiffrageHybride {
-    /// Classical path: serialized Ksym encrypted with Ed25519 or X25519 public key.
-    /// Same format as the legacy `cle` field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cle_ed25519: Option<String>,
-
-    /// PQC path: ML-KEM-1024 encapsulation ciphertext (1568 bytes, base64-encoded).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cle_mlkem_ct: Option<String>,
-
-    /// PQC path: ML-KEM-1024 encapsulation shared secret (32 bytes, base64-encoded).
-    /// Used for integrity verification: decapsulated shared secret must match.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cle_mlkem_ss: Option<String>,
-}
-
+/// Liaison d'intégrité: le secret partagé est vérifié au déchiffrement contre
+/// le résultat de décapsulation (la cle privée ML-KEM voyage à l'intérieur du
+/// blob Ksym chiffré par le chemin classique).
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SymmetricKeyDecryptionRequest {
-    pub cle_symmetrique_ca: String,
+pub struct PqcKsymWrap {
+    /// Ciphertext d'encapsulation ML-KEM — BinData (1568 octets pour ML-KEM-1024).
+    #[serde(with = "bin_data::required")]
+    pub ct: Vec<u8>,
+    /// Secret partagé d'encapsulation ML-KEM — BinData (32 octets).
+    #[serde(with = "bin_data::required")]
+    pub ss: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -674,25 +678,6 @@ impl SymCleV2Entry {
         let cle_secrete = decryption.decrypt(cle_interne)?;
         Ok(CleSecreteSerialisee::from_cle_secrete(cle_secrete, Some(self.key_id), None::<FormatChiffrage>, None::<String>, None::<String>)?)
     }
-}
-
-/// Command to set the symmetric key (Ksym) from an admin-managed encrypted version.
-///
-/// Supports both legacy (32-byte flat key) and hybrid (X448+ML-KEM-1024) formats:
-/// - Legacy: `cle` field contains the Ed25519-asymmetrically-encrypted 32-byte key
-/// - Hybrid: `cle_hybride` field contains the full MongoDB config entry with dual-path
-///   encryption (Ed25519/X25519 + ML-KEM-1024). The `cle` field may still be present
-///   for backward compatibility.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CommandeCleSymmetrique {
-    pub cle: String,
-    pub fingerprint: String,
-
-    /// Hybrid Ksym config entry (D-017.6). When present, the handler uses the hybrid
-    /// path to load and set the key. When absent, falls back to legacy format.
-    /// This is the full config entry (type_, instance_id, fingerprint + nested hybrid struct).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cle_hybride: Option<DocumentCleRechiffrage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -884,5 +869,52 @@ mod tests_bin_data {
         assert_eq!(round_tripe.version, 1);
         assert_eq!(round_tripe.cle_symmetrique, row.cle_symmetrique);
         assert_eq!(round_tripe.nonce_symmetrique, row.nonce_symmetrique);
+    }
+
+    /// DocumentCleRechiffrage (DB doc §1.2, issue 9): format plat version 2 —
+    /// enc_key/pqc_key.ct/pqc_key.ss en BinData, algorithms en strings,
+    /// round-trip BSON complet (entrée CA avec fingerprint None).
+    #[test]
+    fn document_cle_rechiffrage_v2_round_trip() {
+        let doc_row = DocumentCleRechiffrage {
+            type_: "CA".to_string(),
+            instance_id: "CA".to_string(),
+            fingerprint: None,
+            version: 2,
+            enc_key: vec![0x11; 56 + 24 + 64],
+            enc_algo: "x448".to_string(),
+            pqc_key: PqcKsymWrap {
+                ct: vec![0x22; 1568],
+                ss: vec![0x33; 32],
+            },
+            pqc_algo: "mlkem-1024".to_string(),
+        };
+
+        let doc = bson::serialize_to_document(&doc_row).expect("serialize");
+        match doc.get("enc_key") {
+            Some(bson::Bson::Binary(bin)) => assert_eq!(bin.bytes.len(), 56 + 24 + 64),
+            autre => panic!("enc_key devrait etre BinData, trouve: {:?}", autre),
+        }
+        match doc.get("pqc_key").and_then(|v| v.as_document()) {
+            Some(sub) => {
+                assert!(matches!(sub.get("ct"), Some(bson::Bson::Binary(_))));
+                assert!(matches!(sub.get("ss"), Some(bson::Bson::Binary(_))));
+            },
+            None => panic!("pqc_key absent ou non-subdocument"),
+        }
+        assert_eq!(doc.get_i32("version").expect("version"), 2);
+        assert_eq!(doc.get_str("enc_algo").expect("enc_algo"), "x448");
+        assert_eq!(doc.get_str("pqc_algo").expect("pqc_algo"), "mlkem-1024");
+        // fingerprint None -> Bson::Null (sémantique index unique existante).
+        assert!(matches!(doc.get("fingerprint"), Some(bson::Bson::Null)));
+
+        let round_tripe: DocumentCleRechiffrage = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.type_, "CA");
+        assert_eq!(round_tripe.version, 2);
+        assert_eq!(round_tripe.enc_key, doc_row.enc_key);
+        assert_eq!(round_tripe.enc_algo, "x448");
+        assert_eq!(round_tripe.pqc_key.ct, doc_row.pqc_key.ct);
+        assert_eq!(round_tripe.pqc_key.ss, doc_row.pqc_key.ss);
+        assert_eq!(round_tripe.pqc_algo, "mlkem-1024");
     }
 }

@@ -4,7 +4,7 @@ use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::openssl::pkey::{PKey, Private};
 use millegrilles_common_rust::tokio::time::sleep;
 use millegrilles_common_rust::tokio_util::sync::CancellationToken;
-use millegrilles_common_rust::tracing::{error, info, warn};
+use millegrilles_common_rust::tracing::{error, info};
 use millegrilles_common_rust::v3::models::BackupPrivateKeys;
 use std::sync::Arc;
 
@@ -63,17 +63,13 @@ async fn restore(
         result.transaction_count - result.initially_skipped,
     );
 
-    // Repair keys — legacy CA repair requires the master key
+    // Repair keys — structfix issue 9 (DB doc §1.2): la réparation du Ksym
+    // passe par l'entrée CA wrappée pour la cle de backup système (X448);
+    // les cles privées de backup sont requises (D-022). Le master key (CA
+    // Ed25519) ne subsiste que pour la réparation des lignes V1 ca_cles
+    // (D-026). Au moins un matériau est fourni (garanti par state.rs).
     ca_service.reset_ca_undecipherable_flag().await?;
-    match master_key {
-        Some(master_key) => {
-            info!("Repairing all undecipherable keys");
-            symmetric_service.repair_with_master_key(master_key).await?;
-        },
-        None => {
-            warn!("No CA master key provided - skipping V1 undecipherable-key repair");
-        },
-    }
+    symmetric_service.reparer_cles(master_key, backup_keys).await?;
 
     // V2 refill from backup keys (D-025): rebuild the V2 symmetric_cles
     // entries from the self-contained backup wraps in ca_cles. Independent of

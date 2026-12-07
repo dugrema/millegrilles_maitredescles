@@ -1,26 +1,26 @@
 use crate::constants::*;
 use crate::external::crypto::SymmetricEncryptionHandler;
+use crate::external::ksym_storage;
 use crate::models::{CleInterneChiffree, RowClePartition, SymCleV2Entry, chiffree_vers_bin_data, signature_version_vers_i32};
 use crate::models::{DocumentCleRechiffrage, RecupererCleCa, ReponseClesNonDechiffrables, RequeteClesNonDechiffrable, RowCleCaOwned};
-use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as base64_nopad};
 use millegrilles_common_rust::bson::{Document, doc};
 use millegrilles_common_rust::constantes::{FIELD_BID, FIELD_PROCESSED, INDEX_BID, INDEX_DATE_PROCESSED, TRANSACTION_CHAMP_ID};
 use millegrilles_common_rust::error::{Error as CommonError, Error};
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
 use millegrilles_common_rust::millegrilles_cryptographie::heapless;
 use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::SignatureDomaines;
-use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
 use millegrilles_common_rust::millegrilles_cryptographie::x509::EnveloppePrivee;
 use millegrilles_common_rust::mongo_dao::{ChampIndex, IndexOptions, MongoDao, MongoDaoImpl, MongoDaoTyped};
 use millegrilles_common_rust::mongodb::ClientSession;
 use millegrilles_common_rust::mongodb::options::{Hint, UpdateOneModel, WriteModel};
-use millegrilles_common_rust::openssl::pkey::{PKey, Private};
 use millegrilles_common_rust::tokio_stream::StreamExt;
 use millegrilles_common_rust::tracing::{debug, error, info, warn};
+use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFacade;
+use millegrilles_common_rust::v3::models::BackupPrivateKeys;
 use millegrilles_common_rust::bson;
 // DB / Index creation
 
-const KEY_CA: &str = "CA";
+pub const KEY_CA: &str = "CA";
 pub const KEY_LOCAL: &str = "local";
 
 
@@ -287,8 +287,11 @@ pub async fn get_symmetric_ca_key<M>(
 /// new symmetric key batch (CA and local) only when a CA key does not exist.
 /// Raises error when a CA key exists and no matching local key is found.
 ///
-/// New systems: generates X448+ML-KEM-1024 hybrid key (D-017.6).
-/// Existing systems: loads legacy (32-byte) key or hybrid key based on stored format.
+/// structfix issue 9 (DB doc §1.2): le format de configuration est le format
+/// plat version 2 — `enc_key`/`enc_algo` (wrap cle X) + `pqc_key`/`pqc_algo`
+/// (BinData). Aucune variante legacy: l'entrée locale se déchiffre avec la cle
+/// X de l'instance (`private_encryption_key`); l'entrée CA est wrappée pour la
+/// cle de backup système (X448 — récupération hors-ligne uniquement, D-022).
 ///
 /// `force_fresh` (--noresume, D-030): ignore any stored key, delete the existing Ksym
 /// config entries (CA + local) and generate a brand-new X448+ML-KEM-1024 hybrid key.
@@ -296,6 +299,7 @@ pub async fn get_symmetric_ca_key<M>(
 /// decrypt after a noresume restore.
 pub async fn prepare_symmetric_key<M>(
     mongo: &M,
+    outbound: &MessageOutboundFacade,
     private_key: &EnveloppePrivee,
     decryption: &SymmetricEncryptionHandler,
     force_fresh: bool
@@ -304,7 +308,7 @@ pub async fn prepare_symmetric_key<M>(
 
     if force_fresh {
         info!("prepare_symmetric_key: --noresume — discarding the existing Ksym and generating a fresh X448+ML-KEM-1024 hybrid key (security refresh)");
-        return generer_nouvelle_cle_symmetrique_hybride(mongo, private_key, decryption, instance_id.as_str()).await;
+        return generer_nouvelle_cle_symmetrique(mongo, outbound, decryption, instance_id.as_str()).await;
     }
 
     let collection =
@@ -319,25 +323,24 @@ pub async fn prepare_symmetric_key<M>(
 
     match collection.find_one(filtre).await? {
         Some(cle_locale) => {
-            // Detect key format: hybrid if cle_hybride is present
-            if cle_locale.cle_hybride.is_some() {
-                decryption.load_hybrid_key_from_doc(&cle_locale)?;
-                info!("prepare_symmetric_key Local hybrid symmetric key loaded, fingerprint: {}", fingerprint);
-            } else {
-                decryption.set_key(cle_locale.cle)?;
-                info!("prepare_symmetric_key Local legacy symmetric key loaded, fingerprint: {}", fingerprint);
-            }
+            // Format plat version 2 — le check de version est fait dans
+            // `dechiffrer_entree_configuration` (fail-loud, rien à migrer).
+            decryption.charger_ksym(&cle_locale)?;
+            info!("prepare_symmetric_key Local symmetric key loaded, fingerprint: {}", fingerprint);
             Ok(())
         },
         None => {
             // Check if a "CA" encrypted key is available for this instance
             if get_symmetric_ca_key(mongo).await?.is_some() {
-                // CA key exists
-                return Err(CommonError::Str("prepare_symmetric_key Waiting for symmetric key"));
+                // CA key exists — l'entrée CA est wrappée pour la cle de backup
+                // système (X448, hors-ligne): le runtime ne peut pas la
+                // déchiffrer. La réparation passe par le flux de restauration
+                // avec les cles privées de backup (D-022).
+                return Err(CommonError::Str("prepare_symmetric_key Waiting for symmetric key — restore with the system backup private keys (D-022)"));
             }
 
             info!("No CA decryption key found, this is a new system. Initializing new KeyMaster symmetric key (X448+ML-KEM-1024 hybrid).");
-            generer_nouvelle_cle_symmetrique_hybride(mongo, private_key, decryption, instance_id.as_str()).await
+            generer_nouvelle_cle_symmetrique(mongo, outbound, decryption, instance_id.as_str()).await
         }
     }
 }
@@ -346,24 +349,26 @@ pub async fn prepare_symmetric_key<M>(
 /// entries (CA + local for this instance). Used for the virgin bootstrap and for the
 /// `--noresume` re-bootstrap (D-030), where a brand-new key is mandatory.
 ///
+/// The CA entry is wrapped for the system backup public key (X448 — fetched from
+/// CoreTopologie, fail closed D-021); the local entry for this instance's X-Key.
+///
 /// The old entries are deleted and the new ones inserted **in the same transaction**, so a
 /// save failure rolls the delete back (the previous key stays intact) and the new key can
 /// never duplicate stale rows that a later `find_one` might load.
-async fn generer_nouvelle_cle_symmetrique_hybride<M>(
+async fn generer_nouvelle_cle_symmetrique<M>(
     mongo: &M,
-    private_key: &EnveloppePrivee,
+    outbound: &MessageOutboundFacade,
     decryption: &SymmetricEncryptionHandler,
     instance_id: &str,
 ) -> Result<(), CommonError> where M: MongoDaoTyped {
     // Generate hybrid key (D-017.6)
-    decryption.generate_new_hybrid_key()?;
+    decryption.generer_nouvelle_cle()?;
 
-    // Prepare hybrid MongoDB entries
-    let ca_pub = private_key.enveloppe_ca.certificat.public_key()?;
-    let (ca_entry, local_entry) = decryption.prepare_hybrid_config_entries(&ca_pub)?;
+    // Prepare flat configuration entries (DB doc §1.2): CA (backup X448) + local (X-Key)
+    let (ca_entry, local_entry) = decryption.prepare_config_entries(outbound).await?;
 
-    debug!("Encrypted hybrid key\nCA : {} (hybrid)\ninstance_id {} : {} (hybrid)",
-        ca_entry.cle, instance_id, local_entry.cle
+    debug!("Encrypted hybrid key\nCA : enc_algo {} (backup X448)\ninstance_id {} : enc_algo {} (X-Key)",
+        ca_entry.enc_algo, instance_id, local_entry.enc_algo
     );
 
     // Delete old + insert new atomically (single transaction)
@@ -668,13 +673,23 @@ pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDec
     Ok(response)
 }
 
-pub async fn repair_symmetric_with_master_key(
+/// Repair the symmetric key (Ksym) from the CA configuration entry using the
+/// **system backup private keys** (D-022).
+///
+/// structfix issue 9 (DB doc §1.2): l'entrée CA est wrappée pour la cle
+/// publique de backup système (X448) — seule le détenteur de la cle privée de
+/// backup peut la déchiffrer. Le chemin legacy « master key » (Ed25519) est
+/// supprimé (Ed25519 n'est plus dual-use).
+///
+/// After loading the Ksym, saves a new local entry wrapped for the KeyMaster's
+/// own X-Key (runtime-decryptable).
+pub async fn reparer_ksym_depuis_entre_cle_ca(
     mongo: &dyn MongoDao,
     decryption: &SymmetricEncryptionHandler,
-    master_key: &PKey<Private>
+    backup_keys: &BackupPrivateKeys,
 ) -> Result<(), CommonError> {
     let config_collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
-    let ca_row = config_collection.find_one(doc!{"type": "CA"}).await?;
+    let ca_row = config_collection.find_one(doc!{"type": KEY_CA}).await?;
     let ca_info = match ca_row {
         Some(inner) => inner,
         None => {
@@ -683,76 +698,21 @@ pub async fn repair_symmetric_with_master_key(
     };
 
     let ca_config_record: DocumentCleRechiffrage = bson::deserialize_from_document(ca_info)?;
-    debug!("Decrypting symmetric decryption key with master key");
+    debug!("Loading symmetric decryption key from CA entry (backup X448)");
 
-    // Decrypt symmetric key
-    let multibase_key = ca_config_record.cle.as_str();
-    let ca_key_bytes = base64_nopad.decode(&multibase_key[1..])?;
-    let decrypted_key = dechiffrer_asymmetrique_ed25519(&ca_key_bytes, master_key)?;
-    decryption.set_secret_key(decrypted_key)?;
-    let re_encrypted_symmetric_key = decryption.get_self_encrypted_key()?;
-    save_symmetric_decryption_keys(mongo, None, vec![re_encrypted_symmetric_key]).await?;
-    info!("Saved new symmetric decryption key (legacy)");
+    // Classical path: decrypt with the backup X448 private key; the PQC
+    // integrity binding is verified against the ML-KEM key inside the blob.
+    let ksym = ksym_storage::dechiffrer_entree_configuration(
+        &ca_config_record,
+        &backup_keys.x448_priv,
+    )?;
+    decryption.set_ksym(ksym)?;
+    info!("Hybrid Ksym loaded from CA entry (backup key)");
 
-    Ok(())
-}
-
-/// Repair the symmetric key using a master key — hybrid-aware variant (D-017.6).
-///
-/// Uses the CA entry to load the hybrid Ksym (without master key decryption —
-/// the CA entry is already encrypted with CA's Ed25519 key, not the master key).
-/// Saves a new local entry encrypted with the KeyMaster's own public key.
-pub async fn repair_symmetric_with_master_key_hybride(
-    mongo: &dyn MongoDao,
-    decryption: &SymmetricEncryptionHandler,
-) -> Result<(), CommonError> {
-    let config_collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
-    let ca_row = config_collection.find_one(doc!{"type": "CA"}).await?;
-    let ca_info = match ca_row {
-        Some(inner) => inner,
-        None => {
-            return Err(CommonError::Str("No CA row found, the SymmetricEncryptionHandler should have created a new key (invalid state)"))
-        }
-    };
-
-    let ca_config_record: DocumentCleRechiffrage = bson::deserialize_from_document(ca_info)?;
-    debug!("Loading symmetric decryption key from CA entry (hybrid)");
-
-    // Load hybrid key from the CA config entry (replaces in-memory key)
-    decryption.load_hybrid_key_from_doc(&ca_config_record)?;
-    info!("Hybrid Ksym loaded from CA entry");
-
-    // Prepare and save local config entry encrypted with KeyMaster's own Ed25519 key
-    let local_entries = decryption.prepare_config_entries_for_self()?;
-    save_symmetric_decryption_keys(mongo, None, local_entries).await?;
-    info!("Saved new hybrid symmetric decryption key local entry");
-
-    Ok(())
-}
-
-/// Migrate an existing legacy symmetric key to the X448+ML-KEM-1024 hybrid format (D-017.6).
-///
-/// Steps:
-/// 1. Generate a new hybrid key (replaces legacy key in memory)
-/// 2. Save the new hybrid config entry (local only — CA entry stays legacy for admin flow)
-/// 3. Re-encrypt all symmetric_cles entries with the new hybrid key
-///
-/// Note: Re-encryption of symmetric_cles entries requires decrypting them with the old
-/// legacy key first. The caller must ensure the handler has the legacy key loaded.
-pub async fn migrer_cle_symmetrique_vers_hybride<M>(
-    mongo: &M,
-    decryption: &SymmetricEncryptionHandler,
-) -> Result<(), CommonError>
-where M: MongoDaoTyped
-{
-    info!("Migrating symmetric key to X448+ML-KEM-1024 hybrid format");
-
-    // Step 1: Generate new hybrid key and get the config entry
-    let local_entry = decryption.generer_ksym_hybride_migration()?;
-
-    // Step 2: Save the new hybrid config entry
+    // Save a new local entry wrapped for the KeyMaster's own X-Key.
+    let local_entry = decryption.preparer_entree_locale()?;
     save_symmetric_decryption_keys(mongo, None, vec![local_entry]).await?;
-    info!("Migration: new hybrid config entry saved");
+    info!("Saved new symmetric decryption key local entry");
 
     Ok(())
 }

@@ -1,11 +1,9 @@
 use crate::constants::*;
 use crate::external::crypto::SymmetricEncryptionHandler;
-use crate::models::SymmetricKeyDecryptionRequest;
 use millegrilles_common_rust::constantes::*;
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::generateur_messages::RoutageMessageAction;
 use millegrilles_common_rust::rabbitmq_dao::ConfigRoutingExchange;
-use millegrilles_common_rust::serde_json;
 use millegrilles_common_rust::tracing::debug;
 use millegrilles_common_rust::v3::ConfigService;
 use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFacade;
@@ -153,9 +151,12 @@ pub fn init_symmetric_queues(config: &dyn ConfigService, mq: &MessagingServiceIm
         queue_name: Some(format!("{}/{}/{}", DOMAINE_NOM, QUEUE_SYMMETRIC_COMMANDS, fingerprint_pk)),
         routing_keys: vec![
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}", DOMAINE_NOM, COMMANDE_RECHIFFRER_BATCH), exchange: Securite::L3Protege },
-            ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMANDE_CLE_SYMMETRIQUE), exchange: Securite::L3Protege },
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMAND_CERTIFICATE_ROTATION), exchange: Securite::L3Protege },
-            ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE), exchange: Securite::L3Protege },
+            // structfix issue 9 (DB doc §1.2): les bindings `cleSymmetrique`
+            // (médiation Coup D'Oeil) et `migrerCleSymmetriqueHybride` sont
+            // supprimés — commandes obsolètes (l'entrée CA est wrappée pour la
+            // cle de backup système, indéchiffrable par un admin; le Ksym est
+            // toujours hybride).
         ],
         ttl: Some(QUEUE_TTL_DEFAULT),
         durable: true,
@@ -187,28 +188,4 @@ pub async fn emit_certificate(outbound: &MessageOutboundFacade, decryption: &Sym
         // .correlation_id(COMMANDE_CERT_MAITREDESCLES)
         .build();
     outbound.emit_event(routing, ErrorMessage { ok: true, code: None, err: None}).await
-}
-
-/// Emits a request indicating the local symmetric key decryption is not available.
-/// The admin can use the master key to re-encrypt the symmetric key for this certificate.
-pub async fn emit_local_symmetric_key_decryption_request(
-    config: &dyn ConfigService,
-    outbound: &MessageOutboundFacade,
-    encrypted_symmetric_key_for_ca: &str
-) -> Result<(), CommonError> {
-    let private_key = config.get_configuration_pki().get_enveloppe_privee();
-    let instance_id = private_key.enveloppe_pub.get_common_name()?;
-
-    debug!("Request symmetric key for instance_id : {}", instance_id);
-
-    let request = SymmetricKeyDecryptionRequest {
-        cle_symmetrique_ca: encrypted_symmetric_key_for_ca.to_string()
-    };
-
-    let routing = RoutageMessageAction::builder(
-        DOMAINE_NOM, EVENEMENT_DEMANDE_CLE_SYMMETRIQUE, vec![Securite::L3Protege])
-        // .correlation_id(EVENEMENT_DEMANDE_CLE_SYMMETRIQUE)
-        .build();
-
-    outbound.emit_event(routing, serde_json::to_value(request)?).await
 }

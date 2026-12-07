@@ -1,11 +1,11 @@
 use crate::constants::*;
 use crate::errors::{ErreurPermissionRechiffrage, ErrorPermissionRefusee};
-use crate::external::crypto::{KeyGenerationVersion, SymmetricEncryptionHandler};
+use crate::external::crypto::SymmetricEncryptionHandler;
 use crate::external::mongo::*;
 use crate::external::mq::*;
 use crate::flow::maintenance::validate_ticker;
 use crate::models::{CommandCertificateRotation, CommandeRechiffrerBatchDechiffree, RowCleCaOwned, RowCleCaV2, SymCleV2Entry, binaires_vers_bson, chiffree_vers_bin_data, signature_version_vers_i32};
-use crate::models::{CommandeCleSymmetrique, CommandeRechiffrerBatchChiffree, DocumentCleRechiffrage, KeyDecryptionRefused, RowClePartition};
+use crate::models::{CommandeRechiffrerBatchChiffree, KeyDecryptionRefused, RowClePartition};
 use millegrilles_common_rust::base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as _};
 use millegrilles_common_rust::certificats::VerificateurPermissions;
 use millegrilles_common_rust::chiffrage_cle::CommandeAjouterCleDomaine;
@@ -18,7 +18,7 @@ use millegrilles_common_rust::messages_generiques::MessageCedule;
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::FormatChiffrage;
 use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::SignatureDomainesVersion;
 use millegrilles_common_rust::millegrilles_cryptographie::messages_structs::MessageKind;
-use millegrilles_common_rust::millegrilles_cryptographie::x509::EnveloppeCertificat;
+use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoCleX, EnveloppeCertificat};
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree;
 use millegrilles_common_rust::mongo_dao::{MongoDao, MongoDaoImpl, MongoDaoTyped};
 use millegrilles_common_rust::tokio::task::JoinSet;
@@ -33,7 +33,7 @@ use millegrilles_common_rust::{bson, serde_json, tokio};
 use std::sync::Arc;
 use millegrilles_common_rust::bson::{doc, Document};
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
-use millegrilles_common_rust::openssl::pkey::{PKey, Private};
+use millegrilles_common_rust::openssl::pkey::{Id, PKey, Private};
 use millegrilles_common_rust::tokio_stream::StreamExt;
 use millegrilles_common_rust::mongodb::options::{UpdateOneModel, WriteModel};
 use millegrilles_common_rust::v3::models::{BackupPrivateKeys, ErrorMessage};
@@ -225,21 +225,38 @@ impl MaitreDesClesSymmetricServiceImpl {
         debug!("process_newkeys_thread (sym) Closed");
     }
 
-    pub async fn repair_with_master_key(&self, master_key: &PKey<Private>) -> Result<(), CommonError> {
+    /// Repair the keys after a database restoration.
+    ///
+    /// structfix issue 9 (DB doc §1.2): la réparation du Ksym passe par
+    /// l'entrée CA wrappée pour la cle de backup système (X448) — les cles
+    /// privées de backup sont requises (D-022). Le chemin « master key »
+    /// (Ed25519) ne subsiste que pour la réparation des lignes V1 `ca_cles`
+    /// (D-026 — les clefs V1 legacy continuent de fonctionner).
+    ///
+    /// Au moins un matériau de restauration doit être fourni (garanti par
+    /// `state.rs`): master key et/ou cles de backup.
+    pub async fn reparer_cles(
+        &self,
+        master_key: Option<&PKey<Private>>,
+        backup_keys: Option<&BackupPrivateKeys>,
+    ) -> Result<(), CommonError> {
+        // 1. Ksym — recharge depuis l'entrée CA (backup X448) si non chargé.
         if ! self.decryption.is_ready() {
-            // Hybrid-aware repair (D-017.6): use the appropriate variant based on key version
-            match self.decryption.key_version() {
-                KeyGenerationVersion::Hybrid => {
-                    repair_symmetric_with_master_key_hybride(self.mongo.as_ref(), self.decryption.as_ref()).await?;
+            match backup_keys {
+                Some(backup_keys) => {
+                    reparer_ksym_depuis_entre_cle_ca(self.mongo.as_ref(), self.decryption.as_ref(), backup_keys).await?;
                 },
-                KeyGenerationVersion::Legacy => {
-                    repair_symmetric_with_master_key(self.mongo.as_ref(), self.decryption.as_ref(), master_key).await?;
+                None => {
+                    return Err(CommonError::Str(
+                        "reparer_cles: Ksym non chargé et aucune cle privée de backup fournie — impossible de déchiffrer l'entrée CA (DB doc §1.2)"));
                 },
             }
         }
 
-        // Re-encrypt remaining undecipherable keys
-        decrypt_symmetric_keys_from_ca(self.mongo.as_ref(), self.decryption.as_ref(), master_key).await?;
+        // 2. Ré-chiffrement des lignes V1 ca_cles non déchiffrables (master key, D-026).
+        if let Some(master_key) = master_key {
+            decrypt_symmetric_keys_from_ca(self.mongo.as_ref(), self.decryption.as_ref(), master_key).await?;
+        }
 
         // Since this may be a complete CA restoration, check all known symmetric keys and mark
         // them as OK against the CA table. This must run AFTER decrypt_symmetric_keys_from_ca:
@@ -274,8 +291,8 @@ impl MaitreDesClesSymmetricServiceImpl {
 // impl MaitreDesClesSymmetricService for MaitreDesClesSymmetricServiceImpl {}
 
 async fn ticker_job_symmetric(
-    config: &dyn ConfigService,
-    mongo: &MongoDaoImpl,
+    _config: &dyn ConfigService,
+    _mongo: &MongoDaoImpl,
     outbound: &MessageOutboundFacade,
     decryption: &SymmetricEncryptionHandler,
     trigger: MessageValidated,
@@ -293,12 +310,13 @@ async fn ticker_job_symmetric(
 
     debug!("ticker_job_symmetric for h:{} m:{}",hour,minute);
 
-    if ! decryption.is_ready() {
-        // Emit request to decrypt symmetric key (admin with master key) every minute
-        emit_ca_symmetric_key(config, mongo, outbound).await;
-    }
-
     if minute % 2 == 0 {
+        if ! decryption.is_ready() {
+            // structfix issue 9 (DB doc §1.2): pas de médiation runtime — l'entrée CA
+            // est wrappée pour la cle de backup système (X448); la récupération
+            // nécessite le flux de restauration avec les cles privées de backup (D-022).
+            warn!("ticker_job_symmetric: Ksym not loaded — restaurer avec les cles privées de backup si cela persiste (D-022)");
+        }
         if let Err(e) = emit_certificate(outbound, decryption).await {
             error!("Failed to emit certificate: {}", e);
         }
@@ -481,39 +499,19 @@ pub async fn symmetric_init_tasks(
     // Try to load decryption key from mongo
     let enveloppe_privee = config.get_configuration_pki().get_enveloppe_privee();
 
-    match prepare_symmetric_key(mongo, enveloppe_privee.as_ref(), decryption, force_fresh_ksym).await {
+    match prepare_symmetric_key(mongo, outbound, enveloppe_privee.as_ref(), decryption, force_fresh_ksym).await {
         Ok(()) => {
             if let Err(e) = emit_certificate(&outbound, &decryption).await {
                 error!("Error on initial emission of certificate : {:?}", e);
             }
         },
         Err(e) => {
-            // An error here usually means there is no symmetric key available for the certificate
-            debug!("Error loading symmetric key : {}", e);
-            // Emit request to decrypt symmetric key (admin with master key)
-            emit_ca_symmetric_key(config, mongo, outbound).await;
-        }
-    }
-}
-
-async fn emit_ca_symmetric_key(config: &dyn ConfigService, mongo: &MongoDaoImpl, outbound: &MessageOutboundFacade) {
-    // Fetch the symmetric key to have the CA decrypt it (admin in Coup D'Oeil)
-    match get_symmetric_ca_key(mongo).await {
-        Ok(Some(ca_key)) => {
-            if let Err(e) = emit_local_symmetric_key_decryption_request(
-                config,
-                outbound,
-                ca_key.cle.as_str(),
-            ).await {
-                error!("Error on emit_local_symmetric_key_decryption_request: {:?}", e);
-            }
-        },
-        Ok(None) => {
-            // This must not happen, logic flaw in prepare_symmetric_key
-            panic!("prepare_symmetric_key No CA encrypted symmetric key found");
-        },
-        Err(e) => {
-            error!("Error in get_symmetric_ca_key symmetric key : {}", e);
+            // An error here usually means there is no symmetric key available for the certificate.
+            // structfix issue 9 (DB doc §1.2): l'entrée CA est wrappée pour la cle de backup
+            // système (X448) — le runtime ne peut pas la déchiffrer. La récupération passe par
+            // le flux de restauration avec les cles privées de backup (D-022); la médiation
+            // « Coup D'Oeil » (CommandeCleSymmetrique) est supprimée.
+            warn!("Error loading symmetric key : {} — si cela persiste, restaurer avec les cles privées de backup (D-022)", e);
         }
     }
 }
@@ -684,7 +682,7 @@ async fn process_newkeys_v2(
 }
 
 async fn route_instance_command(
-    config: &dyn ConfigService,
+    _config: &dyn ConfigService,
     outbound: &MessageOutboundFacade,
     mongo: &MongoDaoImpl,
     chiffrage: &dyn ChiffrageService,
@@ -707,10 +705,13 @@ async fn route_instance_command(
 
     let delivery_info = message.delivery_info.clone();
     let result = match action.as_str() {
-        COMMANDE_CLE_SYMMETRIQUE => repair_symmetric_key(config, outbound, decryption, mongo, message).await,
         COMMANDE_RECHIFFRER_BATCH => save_key_batch(chiffrage, decryption, outbound, mongo, message).await,
         COMMAND_CERTIFICATE_ROTATION => certificate_rotation(decryption, outbound, mongo, message).await,
-        COMMANDE_MIGRER_CLE_SYMMETRIQUE_VERS_HYBRIDE => migrer_symmetric_key_to_hybrid(outbound, mongo, decryption).await,
+        // structfix issue 9 (DB doc §1.2): `cleSymmetrique` (médiation Coup D'Oeil)
+        // et `migrerCleSymmetriqueHybride` sont supprimés — l'entrée CA est
+        // wrappée pour la cle de backup système (X448), indéchiffrable par un
+        // admin; la récupération passe par le flux de restauration (D-022) et le
+        // Ksym est toujours hybride (rien à migrer).
         _ => {
             warn!("process_newkeys_thread Unsupported action type: {}", action);
             outbound.respond(delivery_info, ErrorMessage::err_code(404, "Unknown action")).await.ok();
@@ -722,102 +723,6 @@ async fn route_instance_command(
         error!("process_newkeys_thread Error: {:?}", e);
         outbound.respond(delivery_info, ErrorMessage::err_code(500, "Server error")).await.ok();
     }
-}
-
-/// This uses a command from Coup D'Oeil to set the symmetric key from a CA re-encrypted version.
-///
-/// Hybrid-aware (D-017.6): checks if `cle_hybride` is present in the command.
-/// - If present: loads the hybrid config entry via `load_hybrid_key_from_doc`
-/// - If absent: falls back to legacy `set_key` path
-async fn repair_symmetric_key(
-    config: &dyn ConfigService,
-    outbound: &MessageOutboundFacade,
-    decryption: &SymmetricEncryptionHandler,
-    mongo: &dyn MongoDao,
-    wrapper: MessageValidated,
-) -> Result<(), CommonError> {
-    let private_key = config.get_configuration_pki().get_enveloppe_privee();
-    let local_fingerprint = private_key.fingerprint()?;
-    let instance_id = private_key.enveloppe_pub.get_common_name()?;
-
-    let command: CommandeCleSymmetrique = wrapper.message.deserialize()?;
-
-    if command.fingerprint != local_fingerprint {
-        warn!("repair_symmetric_key Fingerprint mismatch, key rejected");
-        outbound.respond(wrapper.delivery_info, ErrorMessage {
-            ok: false,
-            code: Some(1),
-            err: Some("Fingerprint mismatch, key rejected".to_string())
-        }).await?;
-        return Ok(());
-    }
-
-    // Hybrid-aware: check if cle_hybride is present
-    if let Some(ref hybride_doc) = command.cle_hybride {
-        // Load hybrid key from the config entry
-        match decryption.load_hybrid_key_from_doc(hybride_doc) {
-            Ok(()) => {
-                info!("repair_symmetric_key Hybrid key loaded successfully");
-            },
-            Err(e) => {
-                warn!("repair_symmetric_key Hybrid key rejected by decryption engine: {:?}", e);
-                outbound.respond(wrapper.delivery_info, ErrorMessage {
-                    ok: false,
-                    code: Some(2),
-                    err: Some("key mismatch, rejected by decryption engine".to_string())
-                }).await?;
-                return Ok(())
-            }
-        }
-
-        // Save the hybrid config entry directly (it's already a full config entry with type_, instance_id, fingerprint)
-        let hybrid_entry = hybride_doc.clone();
-        if let Err(e) = save_symmetric_decryption_keys(mongo, None, vec![hybrid_entry]).await {
-            error!("repair_symmetric_key Error saving hybrid key: {:?}", e);
-            outbound.respond(wrapper.delivery_info, ErrorMessage {
-                ok: false,
-                code: Some(500),
-                err: Some(format!("Generic error: {:?}", e))
-            }).await?;
-            return Ok(())
-        }
-    } else {
-        // Legacy path: decrypt and set the key from base64 string
-        if let Err(e) = decryption.set_key(command.cle.as_str()) {
-            warn!("repair_symmetric_key Key rejected by decryption engine : {:?}", e);
-            outbound.respond(wrapper.delivery_info, ErrorMessage {
-                ok: false,
-                code: Some(2),
-                err: Some("key mismatch, rejected by decryption engine".to_string())
-            }).await?;
-            return Ok(())
-        }
-
-        // Save the legacy config entry
-        let mut keys = Vec::new();
-        keys.push(DocumentCleRechiffrage {
-            type_: KEY_LOCAL.to_string(),
-            instance_id: instance_id.to_string(),
-            fingerprint: Some(local_fingerprint.clone()),
-            cle: command.cle,
-            ..Default::default()
-        });
-
-        if let Err(e) = save_symmetric_decryption_keys(mongo, None, keys).await {
-            error!("repair_symmetric_key Error saving key: {:?}", e);
-            outbound.respond(wrapper.delivery_info, ErrorMessage {
-                ok: false,
-                code: Some(500),
-                err: Some(format!("Generic error: {:?}", e))
-            }).await?;
-            return Ok(())
-        }
-    }
-
-    // Respond ok
-    outbound.respond(wrapper.delivery_info, ErrorMessage::ok()).await?;
-
-    Ok(())
 }
 
 async fn save_key_batch(
@@ -907,20 +812,25 @@ async fn certificate_rotation(
     let instance_id = enveloppe.get_common_name()?;
     let fingerprint = enveloppe.fingerprint()?;
 
-    // Encrypt the key for the new certificate (hybrid-aware, D-017.6)
-    let keys = decryption.get_encrypted_key_variant(&enveloppe.certificat.public_key()?)?;
+    // structfix issue 9 (DB doc §1.2): l'entrée locale est wrappée pour la cle X
+    // du destinataire — extraire l'extension X-Key (OID 1.2.3.4.7) du nouveau
+    // certificat. Fail closed si absente (portage V2-only, D-029).
+    let x_key = enveloppe.get_x_key()?.ok_or_else(|| CommonError::Str(
+        "certificate_rotation: le nouveau certificat n'a pas d'extension X-Key (V2-only, DB doc §1.2)"))?;
+    let id = match x_key.algo {
+        AlgoCleX::X25519 => Id::X25519,
+        AlgoCleX::X448 => Id::X448,
+    };
+    let new_x_pub = PKey::public_key_from_raw_bytes(&x_key.bytes, id)
+        .map_err(|e| CommonError::String(format!("certificate_rotation: cle publique X-Key invalide : {:?}", e)))?;
 
-    // Update each key entry with the new certificate info
-    let mut updated_keys = Vec::new();
-    for mut key in keys {
-        key.type_ = KEY_LOCAL.to_string();
-        key.instance_id = instance_id.to_string();
-        key.fingerprint = Some(fingerprint.clone());
-        updated_keys.push(key);
-    }
+    // Encrypt the key for the new certificate (flat format, DB doc §1.2)
+    let entry = decryption.preparer_entree(
+        &new_x_pub, KEY_LOCAL, instance_id.as_str(), Some(fingerprint.as_str()),
+    )?;
 
     // Save key for new certificate
-    if let Err(e) = save_symmetric_decryption_keys(mongo, None, updated_keys).await {
+    if let Err(e) = save_symmetric_decryption_keys(mongo, None, vec![entry]).await {
         error!("certificate_rotation Error saving key: {:?}", e);
         outbound.respond(wrapper.delivery_info, ErrorMessage {
             ok: false,
@@ -932,38 +842,6 @@ async fn certificate_rotation(
 
     outbound.respond(wrapper.delivery_info, ErrorMessage::ok()).await?;
 
-    Ok(())
-}
-
-/// Migrate the current symmetric key to the X448+ML-KEM-1024 hybrid format (D-017.6).
-///
-/// This command is typically called by an admin through the management interface.
-/// Steps:
-/// 1. Generate a new hybrid key (replaces the current legacy or hybrid key)
-/// 2. Save the new hybrid config entries (CA + local)
-/// 3. The handler is now using the hybrid key — existing symmetric_cles entries
-///    will need to be re-encrypted separately (via rekey/rechiffrer batch)
-async fn migrer_symmetric_key_to_hybrid(
-    outbound: &MessageOutboundFacade,
-    mongo: &dyn MongoDao,
-    decryption: &SymmetricEncryptionHandler,
-) -> Result<(), CommonError> {
-    info!("Command: migrating symmetric key to X448+ML-KEM-1024 hybrid format");
-
-    // Step 1: Generate new hybrid key
-    decryption.generate_new_hybrid_key()?;
-
-    // Step 2: Prepare and save hybrid config entries
-    let ca_pub = decryption.get_ca_public_key()?;
-    let (ca_entry, local_entry) = decryption.prepare_hybrid_config_entries(&ca_pub)?;
-
-    let mut keys = Vec::new();
-    keys.push(ca_entry);
-    keys.push(local_entry);
-
-    save_symmetric_decryption_keys(mongo, None, keys).await?;
-
-    info!("Migration to hybrid format complete — new key is now active");
     Ok(())
 }
 
