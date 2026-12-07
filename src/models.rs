@@ -10,10 +10,111 @@ use millegrilles_common_rust::millegrilles_cryptographie::chiffrage_docs::Encryp
 use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::{SignatureDomaines, SignatureDomainesRef, SignatureDomainesVersion};
 use millegrilles_common_rust::millegrilles_cryptographie::messages_structs::optionepochseconds;
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::CleSecreteX25519;
-use millegrilles_common_rust::{bson, chrono};
+use millegrilles_common_rust::{bson, chrono, multibase};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Debug;
+
+/// Adapter serde pour les champs stockes en **BinData** (DB doc §2.2/§5.2,
+/// A2 — materiel cle en octets bruts, jamais en string encodée).
+///
+/// bson mappe nativement `serialize_bytes` -> `Bson::Binary(Generic)` et
+/// `Bson::Binary(Generic)` -> `visit_byte_buf` (via `deserialize_bytes`),
+/// donc ce module ne fait que router vers ces primitives — aucun encodage de
+/// cote applicatif (contrairement aux adaptateurs base64/hex de serde_with,
+/// qui produiraient des strings). Strict: tout format inattendu echoue — la
+/// migration startup (flow/migration.rs) garantit que toute ligne lue est
+/// deja en BinData.
+pub mod bin_data {
+    use serde::de::Visitor;
+    use serde::{Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(bytes: &Option<Vec<u8>>, serializer: S) -> Result<S::Ok, S::Error>
+    where S: Serializer {
+        match bytes {
+            Some(bytes) => serializer.serialize_some(&BytesRef(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Vec<u8>>, D::Error>
+    where D: Deserializer<'de> {
+        deserializer.deserialize_option(BytesOptionVisitor)
+    }
+
+    /// Variante pour les champs **requis** (`Vec<u8>` non Option) — sous-module
+    /// pour que `#[serde(with = "bin_data::required")]` resolvable (serialize +
+    /// deserialize).
+    pub mod required {
+        use super::BytesVisitor;
+        use serde::{Deserializer, Serializer};
+
+        pub fn serialize<S>(bytes: &Vec<u8>, serializer: S) -> Result<S::Ok, S::Error>
+        where S: Serializer {
+            serializer.serialize_bytes(bytes)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+        where D: Deserializer<'de> {
+            deserializer.deserialize_bytes(BytesVisitor)
+        }
+    }
+
+    /// Newtype pour router les octets vers `serialize_bytes` (-> BinData).
+    struct BytesRef<'a>(&'a [u8]);
+
+    impl<'a> Serialize for BytesRef<'a> {
+        fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+        where S: Serializer {
+            serializer.serialize_bytes(self.0)
+        }
+    }
+
+    struct BytesOptionVisitor;
+
+    impl<'de> Visitor<'de> for BytesOptionVisitor {
+        type Value = Option<Vec<u8>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("BinData optionnel")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E>
+        where E: serde::de::Error {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E>
+        where E: serde::de::Error {
+            Ok(None)
+        }
+
+        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where D: Deserializer<'de> {
+            deserializer.deserialize_bytes(BytesVisitor).map(Some)
+        }
+    }
+
+    struct BytesVisitor;
+
+    impl<'de> Visitor<'de> for BytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("BinData (octets bruts)")
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+        where E: serde::de::Error {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E>
+        where E: serde::de::Error {
+            Ok(v)
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RequeteClesNonDechiffrable {
@@ -41,26 +142,12 @@ pub struct RecupererCleCa {
     pub header: Option<String>,
 }
 
-impl<'a> TryFrom<RowClePartitionRef<'a>> for RecupererCleCa {
-    type Error = Error;
-    fn try_from(value: RowClePartitionRef<'a>) -> Result<Self, Self::Error> {
-        Ok(Self {
-            signature: value.signature.try_into()?,
-            cle_id: value.cle_id.to_string(),
-            format: value.format,
-            iv: match value.iv { Some(inner) => Some(inner.to_string()), None => None },
-            tag: match value.tag { Some(inner) => Some(inner.to_string()), None => None },
-            header: match value.header { Some(inner) => Some(inner.to_string()), None => None },
-        })
-    }
-}
-
 impl<'a> TryFrom<RowCleCaRef<'a>> for RecupererCleCa {
     type Error = Error;
     fn try_from(value: RowCleCaRef<'a>) -> Result<Self, Self::Error> {
         Ok(Self {
             signature: value.signature.try_into()?,
-            cle_id: value.cle_id.to_string(),
+            cle_id: value.key_id.to_string(),
             format: value.format,
             iv: match value.iv { Some(inner) => Some(inner.to_string()), None => None },
             tag: match value.tag { Some(inner) => Some(inner.to_string()), None => None },
@@ -99,7 +186,7 @@ impl TryFrom<RowClePartition> for CleInterneChiffree {
     fn try_from(value: RowClePartition) -> Result<Self, Self::Error> {
         match value.cle_symmetrique.as_ref() {
             Some(cle) => match value.nonce_symmetrique.as_ref() {
-                Some(nonce) => Ok(CleInterneChiffree { cle: cle.clone(), nonce: nonce.clone() }),
+                Some(nonce) => Ok(bin_data_vers_chiffree(cle, nonce)),
                 None => Err(Error::Str("TryFrom<RowClePartition> cle_symmetrique manquante"))
             },
             None => Err(Error::Str("TryFrom<RowClePartition> nonce manquant"))
@@ -107,14 +194,31 @@ impl TryFrom<RowClePartition> for CleInterneChiffree {
     }
 }
 
+/// V1 row of `MaitreDesCles/cles` (symmetric partition keys).
+///
+/// structfix (D-033, DB doc §5): single identifier `keyId` (V1 rows keep their
+/// legacy `cle_id` *value* — A1, disjoint formats), explicit top-level
+/// `version` (copy-up of `signature.version`, 0 = very old NonSigne keys),
+/// and `cle_symmetrique`/`nonce_symmetrique` stored as **BinData** (internal
+/// key material, no string encoding). The legacy `signature` block and the
+/// deprecated content-decryption fields stay for V1 decryption (D-026).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RowClePartition {
-    // Identite
-    pub cle_id: String,
+    // Identite — champ `keyId` (valeur legacy `cle_id` conservee pour V1, A1)
+    #[serde(rename = "keyId")]
+    pub key_id: String,
+    /// Version du format d'entree (0 = NonSigne, 1 = Ed25519 — copy-up de
+    /// `signature.version`; remplace le sniffage par presence de cle, DB doc §5.3).
+    #[serde(default)]
+    pub version: i32,
     pub signature: SignatureDomaines,
 
-    pub cle_symmetrique: Option<String>,
-    pub nonce_symmetrique: Option<String>,
+    /// Cle symmetrique chiffree avec Ksym — BinData (octets bruts, DB doc §5.2).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
+    pub cle_symmetrique: Option<Vec<u8>>,
+    /// Nonce Ksym — BinData.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
+    pub nonce_symmetrique: Option<Vec<u8>>,
 
     // Information de dechiffrage contenu (utilise avec signature version 0)
     #[serde(default, with="optionformatchiffragestr", skip_serializing_if="Option::is_none")]
@@ -136,7 +240,7 @@ impl RowClePartition {
     {
         let cle_interne = match self.cle_symmetrique.as_ref() {
             Some(cle) => match self.nonce_symmetrique.as_ref() {
-                Some(nonce) => Ok(CleInterneChiffree { cle: cle.clone(), nonce: nonce.clone() }),
+                Some(nonce) => Ok(bin_data_vers_chiffree(cle, nonce)),
                 None => Err(Error::Str("to_cle_secrete_serializee cle_symmetrique manquante"))
             },
             None => Err(Error::Str("to_cle_secrete_serializee nonce manquant"))
@@ -144,7 +248,7 @@ impl RowClePartition {
 
         let cle_secrete = rechiffrage_handler.decrypt(cle_interne)?;
 
-        let cle_id = self.cle_id.clone();
+        let key_id = self.key_id.clone();
 
         // Retirer le 'm' multibase du iv/header pour convertir en format nonce
         let nonce = match self.iv {
@@ -163,14 +267,56 @@ impl RowClePartition {
             }
         };
 
-        Ok(CleSecreteSerialisee::from_cle_secrete(cle_secrete, Some(cle_id), self.format, nonce, verification)?)
+        Ok(CleSecreteSerialisee::from_cle_secrete(cle_secrete, Some(key_id), self.format, nonce, verification)?)
     }
 
 }
 
+/// Version numerique d'une [`SignatureDomainesVersion`] — copy-up vers le champ
+/// top-level `version` des lignes V1 (DB doc §2.1/§5).
+pub fn signature_version_vers_i32(version: &SignatureDomainesVersion) -> i32 {
+    match version {
+        SignatureDomainesVersion::NonSigne => 0,
+        SignatureDomainesVersion::Version1 => 1,
+    }
+}
+
+/// Convertit les octets BinData `cle_symmetrique`/`nonce_symmetrique` en
+/// strings multibase attendues par [`SymmetricEncryptionHandler::decrypt`].
+pub fn bin_data_vers_chiffree(cle: &[u8], nonce: &[u8]) -> CleInterneChiffree {
+    CleInterneChiffree {
+        cle: multibase::encode(multibase::Base::Base64, cle),
+        nonce: multibase::encode(multibase::Base::Base64, nonce),
+    }
+}
+
+/// Convertit les strings multibase produites par
+/// [`SymmetricEncryptionHandler::encrypt`] en octets BinData pour l'entrepot.
+pub fn chiffree_vers_bin_data(cle: &str, nonce: &str) -> Result<(Vec<u8>, Vec<u8>), Error> {
+    let cle_bytes = multibase::decode(cle)?.1;
+    let nonce_bytes = multibase::decode(nonce)?.1;
+    Ok((cle_bytes, nonce_bytes))
+}
+
+/// Emballe des octets bruts en `Bson::Binary` (subtype Generic) — necessaire
+/// pour les `doc!`/updates manuels (le macro `doc!` ne convertit pas
+/// `Vec<u8>` automatiquement).
+pub fn binaires_vers_bson(bytes: Vec<u8>) -> bson::Bson {
+    bson::Bson::Binary(bson::Binary {
+        subtype: bson::spec::BinarySubtype::Generic,
+        bytes,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct RowCleCaRef<'a> {
-    pub cle_id: &'a str,
+    /// Champ `keyId` (structfix D-033, DB doc §2.2/§2.3) — pour les lignes V1,
+    /// la valeur legacy `cle_id` est conservee (A1: formats disjoints).
+    #[serde(rename = "keyId")]
+    pub key_id: &'a str,
+    /// Copy-up de `signature.version` (DB doc §2.1) — discriminateur explicite
+    /// V1/V2, remplace le sniffage par presence de cle.
+    pub version: i32,
     pub signature: SignatureDomainesRef<'a>,
     //pub dirty: Option<bool>,
     pub symmetric_ready: Option<bool>,
@@ -192,7 +338,12 @@ pub struct RowCleCaRef<'a> {
 /// Owned variant of RowCleCaRef for dynamic deserialization (D-017.4).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RowCleCaOwned {
-    pub cle_id: String,
+    /// Champ `keyId` (structfix D-033) — valeur legacy `cle_id` pour les V1 (A1).
+    #[serde(rename = "keyId")]
+    pub key_id: String,
+    /// Copy-up de `signature.version` (DB doc §2.1).
+    #[serde(default)]
+    pub version: i32,
     pub signature: SignatureDomaines,
     pub symmetric_ready: Option<bool>,
     #[serde(with = "FromChrono04DateTime")]
@@ -213,7 +364,9 @@ impl TryFrom<RowCleCaOwned> for RecupererCleCa {
     fn try_from(value: RowCleCaOwned) -> Result<Self, Self::Error> {
         Ok(Self {
             signature: value.signature.try_into().unwrap(),
-            cle_id: value.cle_id,
+            // Contrats wire admin (Coup d'oeil) inchanges: le champ `cle_id` de
+            // RecupererCleCa porte la valeur `keyId` (DB doc §2.2/A1).
+            cle_id: value.key_id,
             format: value.format,
             iv: value.iv,
             tag: value.tag,
@@ -241,34 +394,187 @@ pub struct TransactionCleV2 {
 /// **Backup fields are created by the CA server-side.** The client has NO access
 /// to backup keys (not even the public component) — this is backend need-to-know.
 /// During V2 dispatch, the CA:
-/// 1. Derives `backup_key_id` from its own backup key's public key
+/// 1. Derives `backupKeyId` from its own backup key's public key
 ///    (BLAKE2s-256 → 16 bytes → base64url)
-/// 2. Encrypts the symmetric key with the backup key → produces `backup_ct`
-///    (a self-contained `EntreeBackupV1` blob — carries its own ephemeral
-///    X448 pub, ML-KEM encapsulation and nonce)
+/// 2. Encrypts the symmetric key with the backup key → produces the backup wrap
+///    fields (self-contained: ephemeral X448 pub, ML-KEM encapsulation, nonce)
 /// 3. Stores both in the transaction and `ca_cles`
 ///
-/// `backup_ct` = CA-generated backup-wrapped payload (stored in `ca_cles.ct`)
-///
-/// `senderIdmg` and `senderEdPub` come from the validated sender certificate,
-/// not from the command (§6.2.2).
+/// **structfix (D-033, DB doc §3.1)**: le wrap de backup n'est plus serialise
+/// en JSON dans une string (`backup_ct`) — les champs sont **unwrapped** et
+/// typés (`encPub`/`encAlgo`/`pqcEncPub`/`pqcEncAlgo`/`nonce`/`ct`). En JSON
+/// (redo-log), les champs binaires sont des strings base64url (convention
+/// existante `keyId`/`senderEdPub`); la conversion vers BinData happen a
+/// l'ecriture de la ligne `CA/cles` ([`RowCleCaV2`]). `senderIdmg` est supprime
+/// (A3 — le CN du certificat, jamais consomme; l'IDMG n'est pas un input du
+/// keyId per D-003); `senderEdPub` est conserve (verification independante du
+/// keyId).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransactionCleV3 {
     /// Key identifier — base64url(Ed25519 sig, 86 chars) (§4.5).
+    #[serde(rename = "keyId")]
     pub key_id: String,
     /// Domains the key grants access to.
     pub domaines: Vec<String>,
     /// CA-generated: identifies which backup key was used (§6.2.6).
     /// Derived from backup key's public key: `base64url(first 16 bytes of BLAKE2s-256(pubKey))`.
+    #[serde(rename = "backupKeyId")]
     pub backup_key_id: String,
-    /// CA-generated: backup-key-wrapped payload (stored in `ca_cles.ct`).
-    pub backup_ct: String,
-    /// Sender's domain (extracted from validated certificate, §6.2.2).
-    #[serde(default)]
-    pub sender_idmg: String,
-    /// Sender's Ed25519 public key (extracted from validated certificate, §6.2.2).
-    #[serde(default)]
+
+    // Backup wrap unwrapped (structfix D-033) — strings base64url en JSON.
+    /// Ephemeral X448 public key (base64url).
+    #[serde(rename = "encPub")]
+    pub enc_pub: String,
+    /// Classical KEM algorithm identifier (`x448`).
+    #[serde(rename = "encAlgo")]
+    pub enc_algo: String,
+    /// ML-KEM encapsulation ciphertext (base64url) — absent for classical-only wraps.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "pqcEncPub")]
+    pub pqc_enc_pub: Option<String>,
+    /// PQC algorithm identifier (e.g. `mlkem-1024`).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "pqcEncAlgo")]
+    pub pqc_enc_algo: Option<String>,
+    /// ChaCha20-Poly1305 nonce (base64url, 12 bytes).
+    pub nonce: String,
+    /// ChaCha20-Poly1305 ciphertext + tag of the 32-byte secret (base64url).
+    pub ct: String,
+
+    /// Sender's Ed25519 public key (base64url, extracted from validated certificate, §6.2.2).
+    #[serde(default, rename = "senderEdPub")]
     pub sender_ed_pub: String,
+}
+
+impl TransactionCleV3 {
+    /// Construit la transaction a partir du wrap de backup genere par la CA
+    /// (structfix: plus de `vers_json()` — les champs sont copies tels quels).
+    pub fn depuis_entree_backup(
+        key_id: String,
+        domaines: Vec<String>,
+        backup_key_id: String,
+        entree: &millegrilles_common_rust::millegrilles_cryptographie::cle_entree::EntreeBackupV1,
+        sender_ed_pub: String,
+    ) -> Self {
+        Self {
+            key_id,
+            domaines,
+            backup_key_id,
+            enc_pub: entree.encPub.clone(),
+            enc_algo: entree.encAlgo.clone(),
+            pqc_enc_pub: Some(entree.pqcEncPub.clone()),
+            pqc_enc_algo: Some(entree.pqcEncAlgo.clone()),
+            nonce: entree.nonce.clone(),
+            ct: entree.ct.clone(),
+            sender_ed_pub,
+        }
+    }
+}
+
+/// V2 row of `MaitreDesCles/CA/cles` (structfix D-033, DB doc §2.2) — typed
+/// read/write model shared by the write path (`save_new_key_v3`) and the read
+/// paths (refill, batch skips). Discriminator: `version: 2`.
+///
+/// - Single business key `keyId` (**String**, base64url — DB doc §2.2/A1:
+///   debuggability); the legacy `cle_id` mirror is gone.
+/// - Backup wrap **unwrapped** to top-level fields; binary fields (`encPub`,
+///   `pqcEncPub`, `nonce`, `ct`, `senderEdPub`) stored as **BinData** (A2).
+/// - `senderIdmg` removed (A3); `senderEdPub` kept (independent keyId
+///   verification).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RowCleCaV2 {
+    /// base64url(Ed25519 sig, 86 chars) — identifiant metier unique (unique index).
+    #[serde(rename = "keyId")]
+    pub key_id: String,
+    /// Format marker — 2 pour les entrees V2.
+    pub version: i32,
+    /// Domains the key grants access to (part of the signed payload).
+    pub domaines: Vec<String>,
+
+    // Backup wrap unwrapped — BinData (A2).
+    /// Ephemeral X448 public key (raw bytes).
+    #[serde(rename = "encPub", with = "bin_data::required")]
+    pub enc_pub: Vec<u8>,
+    /// Classical KEM algorithm identifier (`x448`).
+    #[serde(rename = "encAlgo")]
+    pub enc_algo: String,
+    /// ML-KEM encapsulation ciphertext (raw bytes) — absent for classical-only wraps.
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "pqcEncPub", with = "bin_data")]
+    pub pqc_enc_pub: Option<Vec<u8>>,
+    /// PQC algorithm identifier (e.g. `mlkem-1024`).
+    #[serde(default, skip_serializing_if = "Option::is_none", rename = "pqcEncAlgo")]
+    pub pqc_enc_algo: Option<String>,
+    /// ChaCha20-Poly1305 nonce (raw bytes, 12).
+    #[serde(with = "bin_data::required")]
+    pub nonce: Vec<u8>,
+    /// ChaCha20-Poly1305 ciphertext + tag of the 32-byte secret (raw bytes).
+    #[serde(with = "bin_data::required")]
+    pub ct: Vec<u8>,
+
+    /// CA-derived backup key identifier (§6.2.6).
+    #[serde(rename = "backupKeyId")]
+    pub backup_key_id: String,
+    /// Sender's raw 32-byte Ed25519 public key (verifies the keyId signature).
+    #[serde(rename = "senderEdPub", with = "bin_data::required")]
+    pub sender_ed_pub: Vec<u8>,
+    /// Always `true` for V2 (CA-side key is restorable by construction; DB doc §2.2).
+    pub symmetric_ready: bool,
+    #[serde(with = "FromChrono04DateTime")]
+    pub date_creation: DateTime<Utc>,
+}
+
+impl RowCleCaV2 {
+    /// Reconstitue l'entree de backup typree a partir des champs unwraps
+    /// (BinData → strings base64url, format attendu par
+    /// `cle_entree::dechiffrer_cle_secrete_backup`).
+    ///
+    /// Le wrap de backup est toujours hybride (X448 + ML-KEM —
+    /// `chiffrer_cle_secrete_backup encapsule toujours) : les champs PQC
+    /// manquants sont une erreur de donnees, pas un wrap classique.
+    pub fn vers_entree_backup(&self) -> Result<millegrilles_common_rust::millegrilles_cryptographie::cle_entree::EntreeBackupV1, millegrilles_common_rust::error::Error> {
+        use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{EntreeBackupV1, b64url_encode};
+        let pqc_enc_pub = self.pqc_enc_pub.as_ref()
+            .map(|bytes| b64url_encode(bytes))
+            .ok_or_else(|| millegrilles_common_rust::error::Error::String(
+                format!("RowCleCaV2.vers_entree_backup: pqcEncPub manquant (keyId {})", self.key_id)))?;
+        let pqc_enc_algo = self.pqc_enc_algo.clone()
+            .ok_or_else(|| millegrilles_common_rust::error::Error::String(
+                format!("RowCleCaV2.vers_entree_backup: pqcEncAlgo manquant (keyId {})", self.key_id)))?;
+        Ok(EntreeBackupV1 {
+            encPub: b64url_encode(&self.enc_pub),
+            encAlgo: self.enc_algo.clone(),
+            pqcEncPub: pqc_enc_pub,
+            pqcEncAlgo: pqc_enc_algo,
+            nonce: b64url_encode(&self.nonce),
+            ct: b64url_encode(&self.ct),
+        })
+    }
+
+    /// Construit la ligne `CA/cles` a partir d'une transaction V3.
+    /// Les champs binaires de la transaction (strings base64url) sont decodes
+    /// en BinData (A2).
+    pub fn depuis_transaction(
+        transaction: &TransactionCleV3,
+        date_creation: DateTime<Utc>,
+    ) -> Result<Self, millegrilles_common_rust::error::Error> {
+        use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::b64url_decode;
+        Ok(Self {
+            key_id: transaction.key_id.clone(),
+            version: 2,
+            domaines: transaction.domaines.clone(),
+            enc_pub: b64url_decode(&transaction.enc_pub)?,
+            enc_algo: transaction.enc_algo.clone(),
+            pqc_enc_pub: match transaction.pqc_enc_pub.as_ref() {
+                Some(s) => Some(b64url_decode(s)?),
+                None => None,
+            },
+            pqc_enc_algo: transaction.pqc_enc_algo.clone(),
+            nonce: b64url_decode(&transaction.nonce)?,
+            ct: b64url_decode(&transaction.ct)?,
+            backup_key_id: transaction.backup_key_id.clone(),
+            sender_ed_pub: b64url_decode(&transaction.sender_ed_pub)?,
+            symmetric_ready: true,
+            date_creation,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -327,31 +633,47 @@ pub struct ReponseClesNonDechiffrables {
     pub idx: u64,
 }
 
-#[derive(Clone, Deserialize)]
-pub struct RowClePartitionRef<'a> {
-    // Identite
-    pub cle_id: &'a str,
-    pub signature: SignatureDomainesRef<'a>,
+/// V2 row of `MaitreDesCles/cles` (structfix D-033, DB doc §5.2) — typed
+/// model shared by the write path (`process_newkeys_v2`), the read path
+/// (`get_symmetric_keys`) and the restore refill.
+///
+/// - Single identifier `keyId` (**String**, base64url) — the `cle_id` mirror
+///   is gone; unique index moved to `keyId`.
+/// - Explicit `version: 2` — replaces key-presence sniffing.
+/// - `cle_symmetrique`/`nonce_symmetrique` stored as **BinData** (internal
+///   key material, DB doc §5.2/§7 item 13).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SymCleV2Entry {
+    /// base64url key id (86 chars) — identifiant metier unique.
+    #[serde(rename = "keyId")]
+    pub key_id: String,
+    /// Format marker — 2 pour les entrees V2.
+    pub version: i32,
+    /// Cle symmetrique chiffree avec Ksym — BinData.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
+    pub cle_symmetrique: Option<Vec<u8>>,
+    /// Nonce Ksym — BinData.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
+    pub nonce_symmetrique: Option<Vec<u8>>,
+    /// Domains the key grants access to (remplace `signature.domaines`).
+    #[serde(default)]
+    pub domaines: Vec<String>,
+}
 
-    // Cle chiffree
-    //pub cle_symmetrique: Option<&'a str>,
-    //pub nonce_symmetrique: Option<&'a str>,
+impl SymCleV2Entry {
+    /// Vers la reponse dechiffragee: dechiffre le secret avec Ksym et le
+    /// serialise ([`CleSecreteSerialisee`]).
+    pub fn to_cle_secrete_serialisee(self, decryption: &SymmetricEncryptionHandler)
+                                     -> Result<CleSecreteSerialisee, Error>
+    {
+        let cle_interne = match (self.cle_symmetrique.as_ref(), self.nonce_symmetrique.as_ref()) {
+            (Some(cle), Some(nonce)) => Ok(bin_data_vers_chiffree(cle, nonce)),
+            _ => Err(Error::Str("SymCleV2Entry missing cle_symmetrique or nonce_symmetrique"))
+        }?;
 
-    // Information de dechiffrage contenu (utilise avec signature version 0)
-    #[serde(default, skip_serializing_if = "Option::is_none", with = "optionformatchiffragestr")]
-    pub format: Option<FormatChiffrage>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub iv: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tag: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub header: Option<&'a str>,
-
-    #[serde(rename(deserialize="_mg-creation"),
-    serialize_with="epochseconds::serialize")] //,
-    // deserialize_with="bson::serde_helpers::chrono_datetime_as_bson_datetime::deserialize")]
-    #[allow(unused)]
-    pub date_creation: DateTime<Utc>,
+        let cle_secrete = decryption.decrypt(cle_interne)?;
+        Ok(CleSecreteSerialisee::from_cle_secrete(cle_secrete, Some(self.key_id), None::<FormatChiffrage>, None::<String>, None::<String>)?)
+    }
 }
 
 /// Command to set the symmetric key (Ksym) from an admin-managed encrypted version.
@@ -420,4 +742,147 @@ impl CleSecreteRechiffrage {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CommandCertificateRotation {
     pub certificat: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests_bin_data {
+    use super::*;
+
+    /// Le adapter `bin_data` doit produire du `Bson::Binary` (subtype Generic)
+    /// et round-triper via bson (DB doc §2.2/§5.2, A2).
+    #[test]
+    fn bin_data_round_trip_option() {
+        let entry = SymCleV2Entry {
+            key_id: "abc123".to_string(),
+            version: 2,
+            cle_symmetrique: Some(vec![1, 2, 3, 250, 255]),
+            nonce_symmetrique: Some(vec![9, 8, 7]),
+            domaines: vec!["domaine1".to_string()],
+        };
+
+        let doc = bson::serialize_to_document(&entry).expect("serialize");
+
+        // Les champs binaires sont du BinData, pas des strings/tableaux.
+        match doc.get("cle_symmetrique").expect("champ cle_symmetrique") {
+            bson::Bson::Binary(bin) => {
+                assert_eq!(bin.subtype, bson::spec::BinarySubtype::Generic);
+                assert_eq!(bin.bytes, vec![1, 2, 3, 250, 255]);
+            },
+            autre => panic!("cle_symmetrique devrait etre BinData, trouve: {:?}", autre),
+        }
+        match doc.get("nonce_symmetrique").expect("champ nonce_symmetrique") {
+            bson::Bson::Binary(bin) => assert_eq!(bin.bytes, vec![9, 8, 7]),
+            autre => panic!("nonce_symmetrique devrait etre BinData, trouve: {:?}", autre),
+        }
+        // Le keyId reste une String (A1).
+        assert_eq!(doc.get_str("keyId").expect("keyId"), "abc123");
+        assert_eq!(doc.get_i32("version").expect("version"), 2);
+
+        let round_tripe: SymCleV2Entry = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.key_id, entry.key_id);
+        assert_eq!(round_tripe.cle_symmetrique, entry.cle_symmetrique);
+        assert_eq!(round_tripe.nonce_symmetrique, entry.nonce_symmetrique);
+        assert_eq!(round_tripe.domaines, entry.domaines);
+    }
+
+    /// OptionNone: le champ est omis a la serialisation et revient a None.
+    #[test]
+    fn bin_data_option_none() {
+        let entry = SymCleV2Entry {
+            key_id: "k".to_string(),
+            version: 2,
+            cle_symmetrique: None,
+            nonce_symmetrique: None,
+            domaines: vec![],
+        };
+        let doc = bson::serialize_to_document(&entry).expect("serialize");
+        assert!(!doc.contains_key("cle_symmetrique"));
+
+        let round_tripe: SymCleV2Entry = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.cle_symmetrique, None);
+        assert_eq!(round_tripe.nonce_symmetrique, None);
+    }
+
+    /// RowCleCaV2: champs binaires requis (encPub/nonce/ct/senderEdPub) en
+    /// BinData, pqcEncPub optionnel, round-trip complet.
+    #[test]
+    fn row_cle_ca_v2_round_trip() {
+        use millegrilles_common_rust::chrono::{Utc, TimeZone};
+        let date = Utc.with_ymd_and_hms(2026, 12, 7, 12, 0, 0).unwrap();
+
+        let row = RowCleCaV2 {
+            key_id: "keyid86chars".to_string(),
+            version: 2,
+            domaines: vec!["d1".to_string(), "d2".to_string()],
+            enc_pub: vec![0xAA; 56],
+            enc_algo: "x448".to_string(),
+            pqc_enc_pub: Some(vec![0xBB; 1568]),
+            pqc_enc_algo: Some("mlkem-1024".to_string()),
+            nonce: vec![0xCC; 12],
+            ct: vec![0xDD; 48],
+            backup_key_id: "bkid".to_string(),
+            sender_ed_pub: vec![0xEE; 32],
+            symmetric_ready: true,
+            date_creation: date,
+        };
+
+        let doc = bson::serialize_to_document(&row).expect("serialize");
+        for champ in ["encPub", "nonce", "ct", "senderEdPub", "pqcEncPub"] {
+            match doc.get(champ) {
+                Some(bson::Bson::Binary(_)) => {},
+                autre => panic!("{} devrait etre BinData, trouve: {:?}", champ, autre),
+            }
+        }
+        assert_eq!(doc.get_str("keyId").expect("keyId"), "keyid86chars");
+        assert_eq!(doc.get_i32("version").expect("version"), 2);
+        assert!(doc.get_bool("symmetric_ready").expect("symmetric_ready"));
+
+        let round_tripe: RowCleCaV2 = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.enc_pub, row.enc_pub);
+        assert_eq!(round_tripe.pqc_enc_pub, row.pqc_enc_pub);
+        assert_eq!(round_tripe.pqc_enc_algo, row.pqc_enc_algo);
+        assert_eq!(round_tripe.nonce, row.nonce);
+        assert_eq!(round_tripe.ct, row.ct);
+        assert_eq!(round_tripe.sender_ed_pub, row.sender_ed_pub);
+        assert_eq!(round_tripe.date_creation, date);
+
+        // vers_entree_backup: BinData -> strings base64url (format
+        // EntreeBackupV1).
+        let entree = row.vers_entree_backup().expect("vers_entree_backup");
+        use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{b64url_encode, b64url_decode};
+        assert_eq!(b64url_decode(&entree.encPub).expect("encPub"), row.enc_pub);
+        assert_eq!(b64url_decode(&entree.nonce).expect("nonce"), row.nonce);
+        assert_eq!(b64url_decode(&entree.ct).expect("ct"), row.ct);
+        assert_eq!(b64url_decode(&entree.pqcEncPub).expect("pqcEncPub"), row.pqc_enc_pub.unwrap());
+        assert_eq!(entree.encAlgo, "x448");
+        assert_eq!(entree.pqcEncAlgo, "mlkem-1024");
+        let _ = b64url_encode(&[]); // sanity import
+    }
+
+    /// RowClePartition V1: cle/nonce BinData + keyId String + version.
+    #[test]
+    fn row_cle_partition_bin_data() {
+        let signature = SignatureDomaines::non_signe(&vec!["domaine1".to_string()], "reference").expect("non_signe");
+        let row = RowClePartition {
+            key_id: "legacy cle id".to_string(),
+            version: 1,
+            signature,
+            cle_symmetrique: Some(vec![7; 60]),
+            nonce_symmetrique: Some(vec![8; 12]),
+            format: None,
+            iv: None,
+            tag: None,
+            header: None,
+        };
+
+        let doc = bson::serialize_to_document(&row).expect("serialize");
+        assert!(matches!(doc.get("cle_symmetrique"), Some(bson::Bson::Binary(_))));
+        assert!(matches!(doc.get("nonce_symmetrique"), Some(bson::Bson::Binary(_))));
+
+        let round_tripe: RowClePartition = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.key_id, row.key_id);
+        assert_eq!(round_tripe.version, 1);
+        assert_eq!(round_tripe.cle_symmetrique, row.cle_symmetrique);
+        assert_eq!(round_tripe.nonce_symmetrique, row.nonce_symmetrique);
+    }
 }

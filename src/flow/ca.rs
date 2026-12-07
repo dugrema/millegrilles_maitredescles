@@ -430,24 +430,24 @@ async fn process_newkeys_v2<M>(
     // the secret with it (CA server-side, client has no backup key access).
     // Fails closed when no backup key is registered (D-021).
     let backup = recuperer_cle_publique_backup(outbound).await?;
-    let (backup_ct, backup_key_id) = generer_backup_ct(&cle_secrete, &backup)?;
+    // structfix (D-033): le wrap de backup reste un struct typee — plus de
+    // `vers_json()` (JSON-in-string banni, structfix §3.4). La transaction et
+    // la ligne ca_cles portent les champs unwraps/typés.
+    let entree_backup = generer_backup_ct(&cle_secrete, &backup)?;
 
     // Build TransactionCleV3 — the long-term persistence record. It carries
     // ONLY backup-key-wrapped material: the client's X25519-wrapped `ct` and
     // ephemeral fields were consumed at dispatch (decrypted above, re-wrapped
     // below) and are deliberately NOT persisted — the KeyMaster X25519 key is
     // ephemeral and must not become a persistence dependency (X25519 audit).
-    let transaction_v3 = TransactionCleV3 {
-        key_id: command.key_id.clone(),
-        domaines: command.domaines.clone(),
-        backup_key_id,
-        backup_ct,
-        sender_idmg: wrapper.certificate.get_common_name()
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default(),
-        sender_ed_pub: sender_ed_pub_b64,
-    };
+    // senderIdmg supprime (A3); senderEdPub conserve (verification keyId).
+    let transaction_v3 = TransactionCleV3::depuis_entree_backup(
+        command.key_id.clone(),
+        command.domaines.clone(),
+        backup.backup_key_id.clone(),
+        &entree_backup,
+        sender_ed_pub_b64,
+    );
 
     let value = serde_json::to_value(&transaction_v3)?;
     transaction.process_value(DOMAINE_NOM, TRANSACTION_CLE_V3, value).await?;
@@ -490,23 +490,25 @@ fn dechiffrer_entree_v2(
 /// §11.3) via `cle_entree::chiffrer_cle_secrete_backup` — never with the
 /// KeyMaster's own key. `backup_key_id` is the one fetched from CoreTopologie
 /// (cross-checked against `calculer_backup_key_id` in the fetch step).
+///
+/// structfix (D-033): retourne l'entree structuree [`cle_entree::EntreeBackupV1`]
+/// — plus de serialisation JSON dans une string (§3.4); les champs unwraps sont
+/// copies dans la transaction / la ligne ca_cles (BinData, A2).
 fn generer_backup_ct(
     cle_secrete: &[u8; TAILLE_CLE_SECRETE],
     backup: &ClePubliqueBackup,
-) -> Result<(String, String), CommonError> {
+) -> Result<cle_entree::EntreeBackupV1, CommonError> {
     let backup_x_pub = PKey::public_key_from_raw_bytes(
         &backup.pub_key_classical_raw,
         millegrilles_common_rust::openssl::pkey::Id::X448,
     ).map_err(|e| CommonError::String(format!("backup classical pub key error: {}", e)))?;
 
-    let entree = cle_entree::chiffrer_cle_secrete_backup(
+    cle_entree::chiffrer_cle_secrete_backup(
         cle_secrete,
         &backup_x_pub,
         &backup.pub_key_pq_raw,
         &backup.algo_pq,
-    ).map_err(|e| CommonError::String(format!("backup wrap error: {}", e)))?;
-
-    Ok((entree.vers_json()?, backup.backup_key_id.clone()))
+    ).map_err(|e| CommonError::String(format!("backup wrap error: {}", e)))
 }
 
 async fn process_requests(

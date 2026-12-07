@@ -1,9 +1,8 @@
 use crate::constants::{NOM_COLLECTION_CA_CLES, NOM_COLLECTION_TRACKING_CA, NOM_COLLECTION_TRANSACTIONS_CA, TRANSACTION_CLE, TRANSACTION_CLE_V2, TRANSACTION_CLE_V3};
 use crate::legacy::legacy_transaction_cle;
-use crate::models::{RowCleCaRef, TransactionCleV2, TransactionCleV3};
+use crate::models::{RowCleCaRef, RowCleCaV2, TransactionCleV2, TransactionCleV3, signature_version_vers_i32};
 use millegrilles_common_rust::async_trait::async_trait;
 use millegrilles_common_rust::bson;
-use millegrilles_common_rust::bson::Bson;
 use millegrilles_common_rust::error::{Error as CommonError, Error};
 use millegrilles_common_rust::mongo_dao::MongoDao;
 use millegrilles_common_rust::serde_json::Value;
@@ -12,10 +11,7 @@ use millegrilles_common_rust::v3::models::{BatchInsertions, TransactionOperation
 use millegrilles_common_rust::v3::{ConfigService, FormatService, TransactionRouter, TransactionService};
 use std::sync::Arc;
 use millegrilles_common_rust::bson::doc;
-use millegrilles_common_rust::bson::Binary;
 use millegrilles_common_rust::mongodb::options::{UpdateOneModel, WriteModel};
-use millegrilles_common_rust::base64::Engine;
-use millegrilles_common_rust::base64::engine::general_purpose::URL_SAFE_NO_PAD as base64url_nopad;
 
 pub struct KeyMasterTransactionService {
     pub ca: Arc<dyn TransactionService>,
@@ -78,10 +74,14 @@ async fn save_new_key(
     let transaction: TransactionCleV2 = wrapper.message.deserialize()?;
 
     let signature = transaction.signature;
-    let cle_id = signature.get_cle_ref()?.to_string();
+    let key_id = signature.get_cle_ref()?.to_string();
+    // structfix (D-033, DB doc §2.1): copy-up de signature.version vers le
+    // champ top-level `version` — discriminateur explicite V1/V2.
+    let version = signature_version_vers_i32(&signature.version);
 
     let insert_doc = RowCleCaRef {
-        cle_id: cle_id.as_str(),
+        key_id: key_id.as_str(),
+        version,
         signature: (&signature).into(),
         symmetric_ready: Some(false),
         date_creation: wrapper.message.estampille,
@@ -102,7 +102,7 @@ async fn save_new_key(
             UpdateOneModel::builder()
                 .upsert(true)
                 .namespace(collection.namespace())
-                .filter(doc! {"cle_id": &cle_id})
+                .filter(doc! {"keyId": &key_id})
                 .update(ops)
                 .build()
         );
@@ -119,11 +119,14 @@ async fn save_new_key(
     Ok(aggregator)
 }
 
-/// V2 key-entry transaction handler (D-017.1).
+/// V2 key-entry transaction handler (D-017.1, structfix D-033).
 ///
-/// Deserializes a `TransactionCleV3` document and writes it to `ca_cles`.
-/// The `ca_cles` entry uses `key_id` as the primary key and stores the
-/// backup-wrapped payload only (§6.3) — no client-side ephemeral material.
+/// Deserializes a `TransactionCleV3` document and writes it to `ca_cles` via
+/// the typed [`RowCleCaV2`] model (DB doc §2.2): single `keyId` String
+/// identifier (no `cle_id` mirror), backup wrap unwrapped to top-level fields
+/// with binary material as BinData (A2), `senderIdmg` removed (A3), explicit
+/// `version: 2`. The `ca_cles` entry stores the backup-wrapped payload only
+/// (§6.3) — no client-side ephemeral material.
 async fn save_new_key_v3(
     mongo: &dyn MongoDao,
     wrapper: TransactionWrapper,
@@ -132,32 +135,10 @@ async fn save_new_key_v3(
     let mut aggregator = TransactionOperationAggregator::new();
     let transaction: TransactionCleV3 = wrapper.message.deserialize()?;
 
-    // Build the ca_cles entry per design §6.3 and §6.5.
-    // New V3 entries store base64url fields as binary (BinData) to avoid
-    // base64 decode/encode overhead on the critical path.
-    let mut doc = bson::Document::new();
-    doc.insert("keyId", bytes_to_bson_binary(&b64url_to_bytes(&transaction.key_id)));
-    // The CA collection has a unique index on cle_id (legacy V1 rows store the
-    // key reference there). V2 entries have no SignatureDomaines, so use the
-    // keyId as cle_id — otherwise every V2 insert collides on the null value.
-    doc.insert("cle_id", Bson::String(transaction.key_id.clone()));
-    doc.insert("version", Bson::Int32(2));
-    doc.insert("domaines", Bson::Array(
-        transaction.domaines.iter().map(|d| Bson::String(d.clone())).collect()
-    ));
-    // ca_cles stores the backup-wrapped payload (backup_ct) only — the client's
-    // original X25519-wrapped ct and ephemeral fields were consumed at dispatch
-    // and are deliberately NOT persisted (X25519 audit: the KeyMaster X25519
-    // key is ephemeral and must not become a persistence dependency).
-    // backup_ct is the JSON serialization of EntreeBackupV1 — self-contained
-    // (carries its own eph pub, ML-KEM encapsulation and nonce), stored as a
-    // string, not as base64url binary.
-    doc.insert("ct", Bson::String(transaction.backup_ct.clone()));
-    doc.insert("backupKeyId", Bson::String(transaction.backup_key_id.clone()));
-    doc.insert("senderIdmg", Bson::String(transaction.sender_idmg.clone()));
-    doc.insert("senderEdPub", bytes_to_bson_binary(&b64url_to_bytes(&transaction.sender_ed_pub)));
-    doc.insert("symmetric_ready", Bson::Boolean(true));
-    doc.insert("date_creation", wrapper.message.estampille);
+    // Typed row model — base64url → BinData conversion happens here (A2).
+    let row = RowCleCaV2::depuis_transaction(&transaction, wrapper.message.estampille)
+        .map_err(|e| CommonError::String(format!("save_new_key_v3 mapping RowCleCaV2: {:?}", e)))?;
+    let doc = bson::serialize_to_document(&row)?;
 
     if ignore_duplicates {
         // Slow workaround for restoration - some duplicates made it to the backups.
@@ -165,11 +146,8 @@ async fn save_new_key_v3(
         let ops = doc! {
             "$setOnInsert": doc,
         };
-        // Filter by binary keyId (§6.5)
-        let key_bytes = b64url_to_bytes(&transaction.key_id);
-        let filter = bson::Document::from_iter(vec![
-            (String::from("keyId"), bytes_to_bson_binary(&key_bytes)),
-        ]);
+        // Filter by the String keyId (DB doc §2.2 — single business key).
+        let filter = doc! { "keyId": transaction.key_id.as_str() };
         let update_model = WriteModel::UpdateOne(
             UpdateOneModel::builder()
                 .upsert(true)
@@ -189,19 +167,4 @@ async fn save_new_key_v3(
     }
 
     Ok(aggregator)
-}
-
-/// Convert a base64url string to raw bytes.
-/// Used for §6.5 binary storage conversion.
-fn b64url_to_bytes(s: &str) -> Vec<u8> {
-    base64url_nopad.decode(s).unwrap_or_default()
-}
-
-/// Convert raw bytes to a BSON Binary field value for §6.5 storage.
-fn bytes_to_bson_binary(bytes: &[u8]) -> Bson {
-    // `Binary::from_base64` expects standard base64 (with padding) — not
-    // base64url. Encode with the STANDARD engine for the round-trip.
-    use millegrilles_common_rust::base64::engine::general_purpose::STANDARD as base64_std;
-    let b64 = base64_std.encode(bytes);
-    Bson::Binary(bson::Binary::from_base64(&b64, None).expect("valid base64"))
 }

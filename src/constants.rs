@@ -25,6 +25,10 @@ pub const DOMAINE_NOM: &str = "MaitreDesCles";
 pub const NOM_COLLECTION_CONFIGURATION: &str = "MaitreDesCles/configuration";
 pub const INDEX_CLES_HACHAGE_BYTES: &str = "index_hachage_bytes";
 pub const INDEX_CLE_ID: &str = "index_cle_id";
+/// structfix (D-033, DB doc §2.2/§5.3): identifiant metier unique `keyId` —
+/// remplace l'index unique `cle_id` (les deux collections de cles).
+pub const INDEX_KEY_ID: &str = "index_key_id";
+pub const CHAMP_KEY_ID: &str = "keyId";
 //pub const INDEX_CLES_HACHAGE_BYTES_DOMAINES: &str = "index_hachage_bytes_domaines";
 pub const INDEX_SYMMETRIC_READY: &str = "index_symmetric_ready";
 pub const INDEX_REDO_LOG_ID: &str = "redo_log_id";
@@ -58,6 +62,9 @@ pub const CHAMP_LISTE_HACHAGE_BYTES: &str = "liste_hachage_bytes";
 pub const CHAMP_LISTE_CLE_REF: &str = "liste_cle_ref";
 pub const CHAMP_LISTE_CLE_ID: &str = "liste_cle_id";
 pub const CHAMP_SYMMETRIC_READY: &str = "symmetric_ready";
+/// Champ date de creation des lignes (structfix D-033, DB doc §2.4 — remplace
+/// la reference `_mg-creation` des index).
+pub const CHAMP_DATE_CREATION: &str = "date_creation";
 pub const CHAMP_DERNIERE_PRESENCE: &str = "derniere_presence";
 // pub const CHAMP_FINGERPRINT_PK: &str = "fingerprint_pk";
 pub const CHAMP_CLE_ID: &str = "cle_id";

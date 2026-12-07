@@ -67,6 +67,12 @@ impl AppContext {
             initialiser_v3(config.as_ref(), config.get_configuraiton_mongo()).await?
         );
 
+        // structfix (D-033): migration startup des lignes de cles vers le
+        // schema structure (keyId unique, version explicite, BinData) — doit
+        // s'executer AVANT la creation des index (index unique `keyId`) et
+        // avant tout acces aux collections de cles. Idempotent.
+        crate::flow::migration::migrer_structfix(mongo.as_ref()).await?;
+
         // Facades
         let outbound = Arc::new(
             MessageOutboundFacade::new(config.clone(), messaging.clone(), format.clone(), security.clone()));

@@ -4,7 +4,7 @@ use crate::external::crypto::{KeyGenerationVersion, SymmetricEncryptionHandler};
 use crate::external::mongo::*;
 use crate::external::mq::*;
 use crate::flow::maintenance::validate_ticker;
-use crate::models::{CommandCertificateRotation, CommandeRechiffrerBatchDechiffree, RowCleCaOwned};
+use crate::models::{CommandCertificateRotation, CommandeRechiffrerBatchDechiffree, RowCleCaOwned, RowCleCaV2, SymCleV2Entry, binaires_vers_bson, chiffree_vers_bin_data, signature_version_vers_i32};
 use crate::models::{CommandeCleSymmetrique, CommandeRechiffrerBatchChiffree, DocumentCleRechiffrage, KeyDecryptionRefused, RowClePartition};
 use millegrilles_common_rust::base64::{engine::general_purpose::STANDARD_NO_PAD as base64_nopad, Engine as _};
 use millegrilles_common_rust::certificats::VerificateurPermissions;
@@ -658,26 +658,26 @@ async fn process_newkeys_v2(
     // Re-encrypt with Ksym
     let cle_rechiffree = handler_rechiffrage.encrypt(&cle_secrete)?;
 
-    // Save the key using V2 key_id — store as minimal V2 document per design §6.3.
-    // V2 symmetric_cles entries contain only: keyId, cle_symmetrique, nonce_symmetrique,
-    // domaines. No SignatureDomaines wrapper, no deprecated fields.
+    // Save the key using V2 key_id — typed V2 document (structfix D-033,
+    // DB doc §5.2): single `keyId` String identifier (no `cle_id` mirror),
+    // explicit `version: 2`, Ksym material as BinData. No SignatureDomaines
+    // wrapper, no deprecated fields.
     // Note: backupKeyId is not included — the symmetric service doesn't have access
     // to backup keys; it only receives the client-provided command fields.
-    let key_id = command.get_cle_id();
+    let key_id = command.get_cle_id().to_string();
     let domaines = command.domaines.clone();
-    let collection = mongo.get_collection(NOM_COLLECTION_SYMMETRIQUE_CLES)?;
-    let v2_doc = bson::doc! {
-        "keyId": key_id,
-        // `cle_id` mirrors `keyId` for V2 entries: the collection has a unique
-        // index on `cle_id` and V2 documents without it would all collide on null.
-        "cle_id": key_id,
-        "cle_symmetrique": cle_rechiffree.cle,
-        "nonce_symmetrique": cle_rechiffree.nonce,
-        "domaines": domaines,
+    let (cle_bytes, nonce_bytes) = chiffree_vers_bin_data(&cle_rechiffree.cle, &cle_rechiffree.nonce)?;
+    let row = SymCleV2Entry {
+        key_id,
+        version: 2,
+        cle_symmetrique: Some(cle_bytes),
+        nonce_symmetrique: Some(nonce_bytes),
+        domaines,
     };
-    collection.insert_one(v2_doc).await?;
+    let collection = mongo.get_collection(NOM_COLLECTION_SYMMETRIQUE_CLES)?;
+    collection.insert_one(bson::serialize_to_document(&row)?).await?;
 
-    debug!("V2 symmetric key saved: keyId={}", key_id);
+    debug!("V2 symmetric key saved: keyId={}", row.key_id);
 
     // Do not send response - the CA handles the reply
     Ok(())
@@ -841,11 +841,17 @@ async fn save_key_batch(
 
         key_ids.push(key_id.clone());
 
+        // structfix (D-033, DB doc §5): keyId + version explicite + cle/nonce
+        // en BinData.
+        let (cle_bytes, nonce_bytes) = chiffree_vers_bin_data(&cle_rechiffree.cle, &cle_rechiffree.nonce)?;
+        let version = signature_version_vers_i32(&key.signature.version);
+
         let mut row = RowClePartition {
-            cle_id: key_id,
+            key_id,
+            version,
             signature: key.signature.clone(),
-            cle_symmetrique: Some(cle_rechiffree.cle),
-            nonce_symmetrique: Some(cle_rechiffree.nonce),
+            cle_symmetrique: Some(cle_bytes),
+            nonce_symmetrique: Some(nonce_bytes),
             // Deprecated fields
             format: None,
             iv: None,
@@ -993,13 +999,12 @@ async fn decrypt_symmetric_keys_from_ca(
         // Use dynamic document deserialization to handle both V1 and V2 schemas.
         let doc: Document = cursor.deserialize_current()?;
 
-        // Detect V2 entries: they use keyId as primary key (no signature field).
-        // V2 entries are processed via process_newkeys_v2 at arrival time, not
-        // through this V1 backup-restore path. Skip with warning.
-        if doc.contains_key("keyId") && !doc.contains_key("signature") {
-            let key_id = doc.get("keyId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown");
+        // structfix (D-033, DB doc §2.3): discriminateur explicite `version` —
+        // plus de sniffage par presence de cle. V2 entries are processed via
+        // process_newkeys_v2 at arrival time, not through this V1 backup-restore
+        // path. Skip with warning.
+        if doc.get_i32("version").ok() == Some(2) {
+            let key_id = doc.get_str("keyId").unwrap_or("unknown");
             warn!("decrypt_symmetric_keys_from_ca: Skipping V2 entry (keyId={}), use process_newkeys_v2 path instead", key_id);
             continue;
         }
@@ -1014,7 +1019,7 @@ async fn decrypt_symmetric_keys_from_ca(
                 dechiffrer_asymmetrique_ed25519(&ca_key_bytes, master_key)?
             },
             None => {
-                warn!("No CA key information present for key_id {}, skipping", key.cle_id);
+                warn!("No CA key information present for key_id {}, skipping", key.key_id);
                 continue
             }
         };
@@ -1022,11 +1027,16 @@ async fn decrypt_symmetric_keys_from_ca(
         // Re-encrypt for symmetric manager
         let re_encrypted_key = encryption_handler.encrypt(&decrypted_key.0)?;
 
+        // structfix (D-033): cle/nonce en BinData + version copy-up depuis la
+        // ligne CA (RowCleCaOwned.version).
+        let (cle_bytes, nonce_bytes) = chiffree_vers_bin_data(&re_encrypted_key.cle, &re_encrypted_key.nonce)
+            .map_err(|e| CommonError::String(format!("decrypt_symmetric_keys_from_ca conversion BinData: {:?}", e)))?;
         let new_key_row = RowClePartition {
-            cle_id: key.cle_id.to_string(),
+            key_id: key.key_id.to_string(),
+            version: key.version,
             signature: key.signature.into(),
-            cle_symmetrique: Some(re_encrypted_key.cle),
-            nonce_symmetrique: Some(re_encrypted_key.nonce),
+            cle_symmetrique: Some(cle_bytes),
+            nonce_symmetrique: Some(nonce_bytes),
             format: key.format,
             iv: match key.iv { Some(val) => Some(val.to_string()), None => None },
             tag: match key.tag { Some(val) => Some(val.to_string()), None => None },
@@ -1034,7 +1044,7 @@ async fn decrypt_symmetric_keys_from_ca(
         };
         let new_key_doc = bson::serialize_to_document(&new_key_row)?;
         keys.push(new_key_doc);
-        key_ids.push(key.cle_id.to_string());
+        key_ids.push(key.key_id.to_string());
         current_count += 1;
 
         if current_count % 200 == 0 {
@@ -1094,11 +1104,9 @@ async fn refill_symmetric_from_backup_cles(
     let collection_ca = mongo.get_collection(NOM_COLLECTION_CA_CLES)?;
     let collection_keys = mongo.get_collection(NOM_COLLECTION_SYMMETRIQUE_CLES)?;
 
-    // V2 entries only: keyId present, signature absent.
-    let filter = doc! {
-        "keyId": { "$exists": true },
-        "signature": { "$exists": false },
-    };
+    // V2 entries only — discriminateur explicite `version` (structfix D-033,
+    // DB doc §2.3; plus de sniffage par presence de cle).
+    let filter = doc! { "version": 2 };
     let total_count = collection_ca.count_documents(filter.clone()).await? as usize;
     let mut cursor = collection_ca.find(filter).await?;
 
@@ -1111,63 +1119,52 @@ async fn refill_symmetric_from_backup_cles(
     while cursor.advance().await? {
         let doc_ca: Document = cursor.deserialize_current()?;
 
-        // ca_cles V2 rows store `cle_id` as the base64url keyId string
-        // (`keyId` itself is BinData per §6.5); the symmetric document uses
-        // the string form for both fields (process_newkeys_v2 shape).
-        let cle_id = doc_ca.get_str("cle_id").map_err(|_| CommonError::String(
-            "refill_v2: V2 ca_cles entry without string cle_id".to_string()))?.to_string();
-        let domaines: Vec<String> = doc_ca.get_array("domaines")
-            .map_err(|e| CommonError::String(format!(
-                "refill_v2: invalid domaines for cle_id {}: {:?}", cle_id, e)))?
-            .iter()
-            .map(|v| v.as_str().map(|s| s.to_string()))
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| CommonError::String(format!(
-                "refill_v2: non-string domaine entry for cle_id {}", cle_id)))?;
+        // structfix (D-033, DB doc §2.2): typed V2 row — `keyId` String,
+        // backup wrap unwrapped (champs BinData). Aucun parsing JSON, plus de
+        // miroir `cle_id`.
+        let row: RowCleCaV2 = bson::deserialize_from_document(doc_ca)
+            .map_err(|e| CommonError::String(format!("refill_v2: invalid V2 ca_cles row: {:?}", e)))?;
 
         // Fail-closed backup key cross-check (D-022 policy, same as the
         // restore-header check).
-        let backup_key_id = doc_ca.get_str("backupKeyId").map_err(|_| CommonError::String(
-            format!("refill_v2: V2 entry without backupKeyId (cle_id {})", cle_id)))?;
-        if backup_key_id != expected_backup_key_id {
+        if row.backup_key_id != expected_backup_key_id {
             return Err(CommonError::String(format!(
-                "refill_v2: backupKeyId mismatch for cle_id {} (document: {}, provided keys: {}) — refusing to decrypt",
-                cle_id, backup_key_id, expected_backup_key_id)));
+                "refill_v2: backupKeyId mismatch for keyId {} (document: {}, provided keys: {}) — refusing to decrypt",
+                row.key_id, row.backup_key_id, expected_backup_key_id)));
         }
 
-        // Decrypt the self-contained backup wrap with the backup private keys.
-        let ct_json = doc_ca.get_str("ct")
-            .map_err(|_| CommonError::String(format!("refill_v2: V2 entry without ct (cle_id {})", cle_id)))?;
-        let entree = cle_entree::EntreeBackupV1::depuis_json(ct_json)
+        // Decrypt the self-contained backup wrap with the backup private keys
+        // (BinData → base64url pour la primitive structuree).
+        let entree = row.vers_entree_backup()
             .map_err(|e| CommonError::String(format!(
-                "refill_v2: invalid backup wrap for cle_id {}: {:?}", cle_id, e)))?;
+                "refill_v2: invalid backup wrap for keyId {}: {:?}", row.key_id, e)))?;
         let cle_secrete = cle_entree::dechiffrer_cle_secrete_backup(
             &entree,
             &backup_keys.x448_priv,
             backup_keys.mlkem_priv.as_ref(),
         ).map_err(|e| CommonError::String(format!(
-            "refill_v2: backup decryption failed for cle_id {}: {:?}", cle_id, e)))?;
+            "refill_v2: backup decryption failed for keyId {}: {:?}", row.key_id, e)))?;
 
-        // Re-encrypt with the current Ksym.
+        // Re-encrypt with the current Ksym (BinData storage, DB doc §5.2).
         let re_chiffree = decryption.encrypt(&cle_secrete)?;
+        let (cle_bytes, nonce_bytes) = chiffree_vers_bin_data(&re_chiffree.cle, &re_chiffree.nonce)?;
 
-        // Upsert the minimal V2 symmetric document (design §6.3). Unlike the
-        // V1 path (insert_many), symmetric_cles is NOT truncated on restore,
-        // so rows may already exist: $set refreshes the secret material
-        // (e.g. after a Ksym rotation), $setOnInsert preserves the identity
-        // fields on first creation.
+        // Upsert the minimal V2 symmetric document (design §6.3, DB doc §5.2).
+        // Unlike the V1 path (insert_many), symmetric_cles is NOT truncated on
+        // restore, so rows may already exist: $set refreshes the secret
+        // material (e.g. after a Ksym rotation), $setOnInsert preserves the
+        // identity fields on first creation.
         models.push(WriteModel::UpdateOne(UpdateOneModel::builder()
             .namespace(collection_keys.namespace())
-            .filter(doc! { "cle_id": cle_id.clone() })
+            .filter(doc! { "keyId": row.key_id.as_str() })
             .update(doc! {
                 "$set": {
-                    "cle_symmetrique": re_chiffree.cle,
-                    "nonce_symmetrique": re_chiffree.nonce,
+                    "cle_symmetrique": binaires_vers_bson(cle_bytes),
+                    "nonce_symmetrique": binaires_vers_bson(nonce_bytes),
                 },
                 "$setOnInsert": {
-                    "keyId": cle_id.clone(),
-                    "cle_id": cle_id.clone(),
-                    "domaines": domaines,
+                    "version": 2,
+                    "domaines": row.domaines.clone(),
                 },
             })
             .upsert(true)

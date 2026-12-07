@@ -1,5 +1,6 @@
 use crate::constants::NOM_COLLECTION_CA_CLES;
 use crate::models::RowCleCaRef;
+use crate::models::signature_version_vers_i32;
 use millegrilles_common_rust::bson;
 use millegrilles_common_rust::bson::doc;
 use millegrilles_common_rust::error::Error as CommonError;
@@ -64,8 +65,11 @@ pub async fn legacy_transaction_cle(mongo: &dyn MongoDao, wrapper: TransactionWr
     };
 
     let key_id = signature.get_cle_ref()?.to_string();
+    // structfix (D-033, DB doc §2.1): copy-up de signature.version (NonSigne → 0).
+    let version = signature_version_vers_i32(&signature.version);
     let insert_doc = RowCleCaRef {
-        cle_id: key_id.as_str(),
+        key_id: key_id.as_str(),
+        version,
         signature: (&signature).into(),
         symmetric_ready: Some(false),
         date_creation: wrapper.message.estampille,
@@ -89,7 +93,7 @@ pub async fn legacy_transaction_cle(mongo: &dyn MongoDao, wrapper: TransactionWr
         UpdateOneModel::builder()
             .upsert(true)
             .namespace(collection.namespace())
-            .filter(doc! {"cle_id": &key_id})
+            .filter(doc! {"keyId": &key_id})
             .update(ops)
             .build()
     );
