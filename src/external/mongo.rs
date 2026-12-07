@@ -4,7 +4,6 @@ use crate::models::{CleInterneChiffree, RowClePartition};
 use crate::models::{DocumentCleRechiffrage, RecupererCleCa, ReponseClesNonDechiffrables, RequeteClesNonDechiffrable, RowCleCaOwned, RowCleCaRef};
 use millegrilles_common_rust::base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD as base64_nopad};
 use millegrilles_common_rust::bson::{Document, doc};
-use millegrilles_common_rust::common_messages::ResponseRequestDechiffrageV2Cle;
 use millegrilles_common_rust::constantes::{CHAMP_CREATION, FIELD_BID, FIELD_DATE_PROCESSED, FIELD_PROCESSED, INDEX_BID, INDEX_DATE_PROCESSED, TRANSACTION_CHAMP_ID};
 use millegrilles_common_rust::error::{Error as CommonError, Error};
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::FormatChiffrage;
@@ -182,14 +181,17 @@ struct SymKeyV2Entry {
     pub domaines: Vec<String>,
 }
 
+/// Recupere et dechiffre les cles symetriques demandees (commande dechiffrageV2).
+///
+/// structfix (D-033): reponse convergee sur [`CleSecreteSerialisee`]
+/// (`secret_base64`/`keyId`, pas de `signature` — champ supprime, obsolete).
 pub async fn get_symmetric_keys<M>(
     mongo: &M,
     decryption: &SymmetricEncryptionHandler,
     cle_ids: &Vec<String>,
     domain: &str,
-    include_signature: bool,
-) -> Result<Vec<ResponseRequestDechiffrageV2Cle>, CommonError> where M: MongoDaoTyped {
-    let mut cles: Vec<ResponseRequestDechiffrageV2Cle> = Vec::new();
+) -> Result<Vec<CleSecreteSerialisee>, CommonError> where M: MongoDaoTyped {
+    let mut cles: Vec<CleSecreteSerialisee> = Vec::new();
 
     let nom_collection = NOM_COLLECTION_SYMMETRIQUE_CLES;
 
@@ -277,17 +279,11 @@ pub async fn get_symmetric_keys<M>(
             }
         };
 
-        // Decrypt and convert to response.
-        let sig_for_response = if include_signature {
-            entry.signature.clone()
-        } else {
-            None
-        };
+        // Decrypt and convert to response (structfix D-033: pas de signature —
+        // le champ est supprime de la reponse dechiffrageV2).
         match entry.to_cle_secrete_serialisee(decryption) {
             Ok(secrete) => {
-                let mut cle: ResponseRequestDechiffrageV2Cle = secrete.into();
-                cle.signature = sig_for_response;
-                cles.push(cle);
+                cles.push(secrete);
             },
             Err(e) => {
                 warn!("requete_dechiffrage_v2 Erreur mapping / dechiffrage cle - SKIP : {:?}", e);

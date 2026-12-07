@@ -10,7 +10,8 @@ use millegrilles_common_rust::base64::{engine::general_purpose::STANDARD_NO_PAD 
 use millegrilles_common_rust::certificats::VerificateurPermissions;
 use millegrilles_common_rust::chiffrage_cle::CommandeAjouterCleDomaine;
 use millegrilles_common_rust::chrono::{Duration, Timelike, Utc};
-use millegrilles_common_rust::common_messages::{ReponseRequeteDechiffrageV2, RequeteDechiffrage, ResponseRequestDechiffrageV2Cle};
+use millegrilles_common_rust::common_messages::{ReponseRequeteDechiffrageV2, RequeteDechiffrage};
+use millegrilles_common_rust::millegrilles_cryptographie::chiffrage_cles::CleSecreteSerialisee;
 use millegrilles_common_rust::constantes::{COMMANDE_AJOUTER_CLE_DOMAINES_V2, DELEGATION_GLOBALE_PROPRIETAIRE, REQUETE_CERT_MAITREDESCLES, Securite};
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::messages_generiques::MessageCedule;
@@ -362,7 +363,7 @@ async fn decrypt_keys_v2<M>(
     requete: RequeteDechiffrage,
     delivery_info: DeliveryInfo,
     certificate: Arc<EnveloppeCertificat>
-) -> Result<(Option<Vec<ResponseRequestDechiffrageV2Cle>>, Arc<EnveloppeCertificat>), CommonError> where M: MongoDaoTyped {
+) -> Result<(Option<Vec<CleSecreteSerialisee>>, Arc<EnveloppeCertificat>), CommonError> where M: MongoDaoTyped {
     // Verifier que la requete est autorisee
     let certificat = match check_key_decryption_request(pki, &requete, certificate.clone()).await {
         Ok((certificate, _)) => certificate,
@@ -386,23 +387,24 @@ async fn decrypt_keys_v2<M>(
         return Err(CommonError::Str("Access denied: re-encryption certificate has no X-Key (V2-only mode)"));
     }
 
-    // Support old key request format to recover key_ids
-    let requested_key_ids = match requete.cle_ids {
+    // structfix (D-033, message doc §2.1): `cle_ids` → `keyIds` — renommage
+    // cassant atomique, plus de fallback `liste_hachage_bytes` (champ supprime,
+    // A5). Les cles V1 legacy envoient leurs anciennes valeurs `cle_id` sous
+    // `keyIds` (A1 — formats disjoints, aucune collision).
+    let requested_key_ids = match requete.key_ids {
         Some(inner) => inner,
-        None => match requete.liste_hachage_bytes {
-            Some(inner) => inner,
-            None => {
-                return Err(CommonError::Str("requete_dechiffrage_v2 requete sans cle_ids ni liste_hachage_bytes"));
-            }
+        None => {
+            return Err(CommonError::Str("requete_dechiffrage_v2 requete sans keyIds"));
         }
     };
 
+    // structfix (D-033): reponse convergee sur `CleSecreteSerialisee` — plus de
+    // champ `signature` (inclure_signature supprime, obsolete).
     let keys = get_symmetric_keys(
         mongo,
         decryption,
         &requested_key_ids,
         requete.domaine.as_str(),
-        Some(true) == requete.inclure_signature,
     ).await?;
 
     if keys.is_empty() {
@@ -443,7 +445,7 @@ async fn check_key_decryption_request(
 
     // Reject if not admin and no domains specified
     if !is_admin && allowed_domains.is_none() {
-        debug!("check_key_decryption_request Decryption request for {:?} refused", requete.liste_hachage_bytes);
+        debug!("check_key_decryption_request Decryption request for {:?} refused", requete.key_ids);
         return Err(ErreurPermissionRechiffrage::Refuse(ErrorPermissionRefusee { code: 0, err: "Autorisation refusee - permission manquante".to_string() }) );
     }
 
