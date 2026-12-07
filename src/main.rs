@@ -90,6 +90,18 @@ fn init_resources() {
 
 /// This runs once on startup after all the wiring is done and threads are started
 async fn init_tasks(config: &dyn ConfigService, mongo: &MongoDaoImpl, outbound: &MessageOutboundFacade, decryption: &SymmetricEncryptionHandler, force_fresh_ksym: bool) {
+    // structfix issue 9: le bootstrap vierge émet désormais une requête bloquante
+    // (récupération de la cle publique X448 de backup auprès de CoreTopologie)
+    // avant tout autre trafic MQ. La file de réponse est créée de façon
+    // asynchrone par le thread consumer — sans attendre `is_ready`, la première
+    // publication échoue silencieusement ("Message is missing reply to/correlation
+    // id"), le waiter expire après le timeout (15s) et la cle Ksym n'est jamais
+    // générée. Attendre la disponibilité MQ avant les tâches initiales.
+    match outbound.wait_ready(Some(10_000)).await {
+        Ok(()) => debug!("MQ ready (reply queue active) — running initial tasks"),
+        Err(e) => warn!("Error waiting for queues to be ready before initial tasks: {:?}", e),
+    }
+
     // Initial tasks to run once for the symmetric keymaster
     symmetric_init_tasks(config, mongo, outbound, decryption, force_fresh_ksym).await;
 
