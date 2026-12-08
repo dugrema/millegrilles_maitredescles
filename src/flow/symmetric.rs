@@ -64,6 +64,11 @@ impl MaitreDesClesSymmetricServiceImpl {
     pub async fn configure(&self, mq: &MessagingServiceImpl, config: &ConfigServiceDbImpl) -> Result<(), CommonError> {
         init_symmetric_queues(config, mq)?;
         create_index_mongodb_symmetric(self.mongo.as_ref()).await?;
+
+        if v2_only_mode() {
+            info!("Operating in V2 key (separate X-Key) mode exclusively, dual-use keys are rejected");
+        }
+
         Ok(())
     }
 
