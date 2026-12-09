@@ -5,7 +5,11 @@ use std::sync::OnceLock;
 pub const QUEUE_TTL_DEFAULT: u32 = 300_000;
 
 /// V2-only mode flag (D-028 / D-029), read once from the `MG_MAITREDESCLES_V2_ONLY`
-/// environment variable ("1" or "true" enables it). Default: **off** (legacy behaviour).
+/// environment variable. Default: **on** — V2-only is the target state, so disabling
+/// it must be explicit: only the value `"0"` turns the mode off (migration-window
+/// escape hatch; audit finding F11, 2026-12-09 — previously the default was off,
+/// which silently kept the V1 classical registration path open if the env var was
+/// forgotten at prod cutover).
 ///
 /// This is the single all-or-nothing switch for the V2 clean break in prod:
 /// - V1 `ajouterCleDomaines` registration is rejected with `410 Obsolete` (D-028).
@@ -15,9 +19,10 @@ static V2_ONLY: OnceLock<bool> = OnceLock::new();
 
 pub fn v2_only_mode() -> bool {
     *V2_ONLY.get_or_init(|| {
-        std::env::var("MG_MAITREDESCLES_V2_ONLY")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+        match std::env::var("MG_MAITREDESCLES_V2_ONLY") {
+            Ok(v) => v != "0",
+            Err(_) => true,
+        }
     })
 }
 
