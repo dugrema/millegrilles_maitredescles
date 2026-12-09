@@ -232,11 +232,11 @@ impl MaitreDesClesSymmetricServiceImpl {
 
     /// Repair the keys after a database restoration.
     ///
-    /// structfix issue 9 (DB doc §1.2): la réparation du Ksym passe par
-    /// l'entrée CA wrappée pour la cle de backup système (X448) — les cles
-    /// privées de backup sont requises (D-022). Le chemin « master key »
-    /// (Ed25519) ne subsiste que pour la réparation des lignes V1 `ca_cles`
-    /// (D-026 — les clefs V1 legacy continuent de fonctionner).
+    /// D-037: la réparation du Ksym passe par l'entrée CA (version 3) — wrap
+    /// hybride véritable pour les cles de backup système (X448 + ML-KEM-1024):
+    /// **les deux** cles privées de backup sont requises (D-022). Le chemin
+    /// « master key » (Ed25519) ne subsiste que pour la réparation des lignes
+    /// V1 `ca_cles` (D-026 — les clefs V1 legacy continuent de fonctionner).
     ///
     /// Au moins un matériau de restauration doit être fourni (garanti par
     /// `state.rs`): master key et/ou cles de backup.
@@ -317,9 +317,10 @@ async fn ticker_job_symmetric(
 
     if minute % 2 == 0 {
         if ! decryption.is_ready() {
-            // structfix issue 9 (DB doc §1.2): pas de médiation runtime — l'entrée CA
-            // est wrappée pour la cle de backup système (X448); la récupération
-            // nécessite le flux de restauration avec les cles privées de backup (D-022).
+            // D-037: pas de médiation runtime — l'entrée CA est wrappée pour les
+            // cles de backup système (X448 + ML-KEM-1024); la récupération
+            // nécessite le flux de restauration avec les deux cles privées de
+            // backup (D-022).
             warn!("ticker_job_symmetric: Ksym not loaded — restaurer avec les cles privées de backup si cela persiste (D-022)");
         }
         if let Err(e) = emit_certificate(outbound, decryption).await {

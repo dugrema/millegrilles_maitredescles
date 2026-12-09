@@ -578,50 +578,78 @@ impl RowCleCaV2 {
 }
 
 /// Document `MaitreDesCles/configuration` (DB doc §1.2, issue 9) — format
-/// plat version 2: wrap classique vers la cle X du destinataire (`enc_key` /
-/// `enc_algo`) + chemin PQC (`pqc_key` / `pqc_algo`), matériel binaire en
-/// **BinData** (aucun encodage string).
+/// plat, matériel binaire en **BinData** (aucun encodage string). Deux types
+/// d'entrées, discriminés par `version`:
+///
+/// - **local** (version 2): wrap classique vers la cle X de l'instance
+///   (`enc_key` / `enc_algo`, blob `[eph_pub][nonce: 24][ct+tag]`,
+///   `chiffrer_asymmetrique_x_large`) + liaison d'intégrité PQC
+///   (`pqc_key.ct` / `pqc_key.ss`, encapsulation pour la cle ML-KEM du Ksym
+///   lui-même — warn-only).
+/// - **CA** (version 3, D-037): wrap **hybride véritable** vers la cle de
+///   backup système — `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)`,
+///   le déchiffrement requiert **les deux** clefs privées de backup
+///   (fail-closed par construction). Blob `enc_key` au format
+///   `[eph_pub_x448][nonce: 12][ct+tag]`, `pqc_key` ne porte que `ct` (le
+///   secret partagé est re-dérivé à la décapsulation et lié au KDF), et
+///   `backup_key_id` est présent pour le recoupement à la restauration.
 ///
 /// Les champs legacy `cle` (wrap Ed25519 — dual-use banni) et `cle_hybride`
-/// sont supprimés; rien à migrer (rupture propre V2-only, dev1 reconstruit
-/// d'zero). Le champ `version` explicite remplace `KeyGenerationVersion`
-/// (en mémoire) et le sniffage par présence de `cle_hybride` (DB doc §1.4).
+/// sont supprimés; rien à migrer (rupture propre, dev1 reconstruit d'zero).
+/// Le champ `version` explicite remplace `KeyGenerationVersion` (en mémoire)
+/// et le sniffage par présence de `cle_hybride` (DB doc §1.4).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DocumentCleRechiffrage {
     #[serde(rename="type")]
     pub type_: String,
     pub instance_id: String,
     pub fingerprint: Option<String>,
-    /// Marqueur de format — `2` pour le format plat hybride (DB doc §1.4).
+    /// Marqueur de format — `2` (locale, DB doc §1.4), `3` (CA hybride, D-037).
     pub version: i32,
-    /// Wrap classique du Ksym sérialisé — BinData, format compacté
-    /// `[eph_pub][nonce: 24][ct+tag]` (`chiffrer_asymmetrique_x_large`).
+    /// Wrap du Ksym sérialisé — BinData. Format compacté selon la version:
+    /// v2 `[eph_pub][nonce: 24][ct+tag]` (`chiffrer_asymmetrique_x_large`),
+    /// v3 `[eph_pub_x448][nonce: 12][ct+tag]` (`chiffrer_payload_backup`).
     #[serde(with = "bin_data::required")]
     pub enc_key: Vec<u8>,
     /// Identifiant de l'algorithme classique — estampillé depuis la cle du
     /// destinataire (`"x25519"` entrée locale X-Key, `"x448"` cle de backup
     /// système pour l'entrée CA). Swappable (DB doc §1.2).
     pub enc_algo: String,
-    /// Chemin PQC — encapsulation ML-KEM (liaison d'intégrité).
+    /// Matériel PQC — encapsulation ML-KEM. v2 (locale): `ct` + `ss`
+    /// (liaison d'intégrité). v3 (CA, D-037): `ct` seulement.
     #[serde(rename = "pqc_key")]
     pub pqc_key: PqcKsymWrap,
     /// Identifiant de l'algorithme PQC (p.ex. `"mlkem-1024"`).
     pub pqc_algo: String,
+    /// `backupKeyId` de la cle de backup système (entrées CA version 3,
+    /// D-037) — recoupé contre les cles privées fournies à la restauration
+    /// (fail-closed, même convention que les lignes V2 `ca_cles`). Absent
+    /// pour les entrées locales.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_key_id: Option<String>,
 }
 
 /// Matériel du chemin PQC (DB doc §1.2) — encapsulation ML-KEM.
 ///
-/// Liaison d'intégrité: le secret partagé est vérifié au déchiffrement contre
-/// le résultat de décapsulation (la cle privée ML-KEM voyage à l'intérieur du
-/// blob Ksym chiffré par le chemin classique).
+/// v2 (entrée locale): liaison d'intégrité — le secret partagé est vérifié au
+/// déchiffrement contre le résultat de décapsulation (la cle privée ML-KEM
+/// voyage à l'intérieur du blob Ksym chiffré par le chemin classique).
+///
+/// v3 (entrée CA, D-037): `ct` seul — le secret partagé est re-dérivé à la
+/// décapsulation avec la cle privée ML-KEM de backup et lié au KDF hybride;
+/// aucune vérification séparée n'est nécessaire (l'AEAD échoue si le KDF
+/// diffère).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PqcKsymWrap {
     /// Ciphertext d'encapsulation ML-KEM — BinData (1568 octets pour ML-KEM-1024).
     #[serde(with = "bin_data::required")]
     pub ct: Vec<u8>,
     /// Secret partagé d'encapsulation ML-KEM — BinData (32 octets).
-    #[serde(with = "bin_data::required")]
-    pub ss: Vec<u8>,
+    ///
+    /// Présent uniquement en version 2 (liaison d'intégrité, entrée locale).
+    /// Absent en version 3 (entrée CA, D-037): re-dérivé à la décapsulation.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
+    pub ss: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -871,28 +899,29 @@ mod tests_bin_data {
         assert_eq!(round_tripe.nonce_symmetrique, row.nonce_symmetrique);
     }
 
-    /// DocumentCleRechiffrage (DB doc §1.2, issue 9): format plat version 2 —
-    /// enc_key/pqc_key.ct/pqc_key.ss en BinData, algorithms en strings,
-    /// round-trip BSON complet (entrée CA avec fingerprint None).
+    /// DocumentCleRechiffrage (DB doc §1.2, issue 9): format plat version 2
+    /// (entrée locale) — enc_key/pqc_key.ct/pqc_key.ss en BinData,
+    /// algorithms en strings, round-trip BSON complet.
     #[test]
     fn document_cle_rechiffrage_v2_round_trip() {
         let doc_row = DocumentCleRechiffrage {
-            type_: "CA".to_string(),
-            instance_id: "CA".to_string(),
-            fingerprint: None,
+            type_: "local".to_string(),
+            instance_id: "instance-1".to_string(),
+            fingerprint: Some("fp1".to_string()),
             version: 2,
-            enc_key: vec![0x11; 56 + 24 + 64],
-            enc_algo: "x448".to_string(),
+            enc_key: vec![0x11; 32 + 24 + 64],
+            enc_algo: "x25519".to_string(),
             pqc_key: PqcKsymWrap {
                 ct: vec![0x22; 1568],
-                ss: vec![0x33; 32],
+                ss: Some(vec![0x33; 32]),
             },
             pqc_algo: "mlkem-1024".to_string(),
+            backup_key_id: None,
         };
 
         let doc = bson::serialize_to_document(&doc_row).expect("serialize");
         match doc.get("enc_key") {
-            Some(bson::Bson::Binary(bin)) => assert_eq!(bin.bytes.len(), 56 + 24 + 64),
+            Some(bson::Bson::Binary(bin)) => assert_eq!(bin.bytes.len(), 32 + 24 + 64),
             autre => panic!("enc_key devrait etre BinData, trouve: {:?}", autre),
         }
         match doc.get("pqc_key").and_then(|v| v.as_document()) {
@@ -903,18 +932,69 @@ mod tests_bin_data {
             None => panic!("pqc_key absent ou non-subdocument"),
         }
         assert_eq!(doc.get_i32("version").expect("version"), 2);
-        assert_eq!(doc.get_str("enc_algo").expect("enc_algo"), "x448");
+        assert_eq!(doc.get_str("enc_algo").expect("enc_algo"), "x25519");
         assert_eq!(doc.get_str("pqc_algo").expect("pqc_algo"), "mlkem-1024");
+
+        // backup_key_id absent (None) -> champ omis.
+        assert!(doc.get("backup_key_id").is_none());
+
+        let round_tripe: DocumentCleRechiffrage = bson::deserialize_from_document(doc).expect("deserialize");
+        assert_eq!(round_tripe.type_, "local");
+        assert_eq!(round_tripe.version, 2);
+        assert_eq!(round_tripe.enc_key, doc_row.enc_key);
+        assert_eq!(round_tripe.enc_algo, "x25519");
+        assert_eq!(round_tripe.pqc_key.ct, doc_row.pqc_key.ct);
+        assert_eq!(round_tripe.pqc_key.ss, doc_row.pqc_key.ss);
+        assert_eq!(round_tripe.pqc_algo, "mlkem-1024");
+        assert_eq!(round_tripe.backup_key_id, None);
+    }
+
+    /// DocumentCleRechiffrage version 3 (entrée CA, D-037): `pqc_key.ss`
+    /// absent, `backup_key_id` présent, round-trip BSON complet (fingerprint
+    /// None -> Bson::Null, sémantique index unique existante).
+    #[test]
+    fn document_cle_rechiffrage_v3_ca_round_trip() {
+        let doc_row = DocumentCleRechiffrage {
+            type_: "CA".to_string(),
+            instance_id: "CA".to_string(),
+            fingerprint: None,
+            version: 3,
+            // [eph_pub_x448: 56][nonce: 12][ct+tag: var]
+            enc_key: vec![0x11; 56 + 12 + 64],
+            enc_algo: "x448".to_string(),
+            pqc_key: PqcKsymWrap {
+                ct: vec![0x22; 1568],
+                ss: None, // D-037: re-dérivé à la décapsulation, jamais stocké
+            },
+            pqc_algo: "mlkem-1024".to_string(),
+            backup_key_id: Some("AbCdEfGhIjKlMnOpQrStUv".to_string()),
+        };
+
+        let doc = bson::serialize_to_document(&doc_row).expect("serialize");
+        match doc.get("enc_key") {
+            Some(bson::Bson::Binary(bin)) => assert_eq!(bin.bytes.len(), 56 + 12 + 64),
+            autre => panic!("enc_key devrait etre BinData, trouve: {:?}", autre),
+        }
+        match doc.get("pqc_key").and_then(|v| v.as_document()) {
+            Some(sub) => {
+                assert!(matches!(sub.get("ct"), Some(bson::Bson::Binary(_))));
+                // D-037: ss absent du document v3.
+                assert!(sub.get("ss").is_none(), "pqc_key.ss devrait etre absent en v3");
+            },
+            None => panic!("pqc_key absent ou non-subdocument"),
+        }
+        assert_eq!(doc.get_i32("version").expect("version"), 3);
+        assert_eq!(doc.get_str("backup_key_id").expect("backup_key_id"), "AbCdEfGhIjKlMnOpQrStUv");
         // fingerprint None -> Bson::Null (sémantique index unique existante).
         assert!(matches!(doc.get("fingerprint"), Some(bson::Bson::Null)));
 
         let round_tripe: DocumentCleRechiffrage = bson::deserialize_from_document(doc).expect("deserialize");
         assert_eq!(round_tripe.type_, "CA");
-        assert_eq!(round_tripe.version, 2);
+        assert_eq!(round_tripe.version, 3);
         assert_eq!(round_tripe.enc_key, doc_row.enc_key);
         assert_eq!(round_tripe.enc_algo, "x448");
         assert_eq!(round_tripe.pqc_key.ct, doc_row.pqc_key.ct);
-        assert_eq!(round_tripe.pqc_key.ss, doc_row.pqc_key.ss);
-        assert_eq!(round_tripe.pqc_algo, "mlkem-1024");
+        assert_eq!(round_tripe.pqc_key.ss, None);
+        assert_eq!(round_tripe.backup_key_id.as_deref(), Some("AbCdEfGhIjKlMnOpQrStUv"));
     }
 }

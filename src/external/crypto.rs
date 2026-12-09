@@ -1,6 +1,6 @@
 use crate::external::backup_key::recuperer_cle_publique_backup;
 use crate::external::ksym_storage;
-use crate::external::mongo::{KEY_CA, KEY_LOCAL};
+use crate::external::mongo::KEY_LOCAL;
 use crate::models::{CleInterneChiffree, DocumentCleRechiffrage};
 use millegrilles_common_rust::certificats::VerificateurPermissions;
 use millegrilles_common_rust::chacha20poly1305::aead::{Aead, Nonce};
@@ -24,9 +24,10 @@ use std::sync::{Arc, Mutex};
 ///
 /// structfix issue 9 (DB doc §1.2): the key is **always** hybrid — the legacy
 /// flat 32-byte variant (`KeyGenerationVersion::Legacy` / `ActiveKsymKey::Legacy`)
-/// is removed (V2-only clean break, nothing to migrate). The persisted
-/// configuration format is the flat version-2 shape (`enc_key`/`enc_algo` +
-/// `pqc_key`/`pqc_algo`, BinData).
+/// is removed (clean break, nothing to migrate). The persisted configuration
+/// format is the flat shape: **local entries** version 2 (classical X-Key wrap
+/// + PQC integrity binding), **CA entries** version 3 (true hybrid wrap —
+/// D-037, decryption requires both backup private keys). BinData throughout.
 pub struct SymmetricEncryptionHandler {
     /// Enveloppe de la cle prive locale.
     /// Utiliser pour dechiffrer messages recus (e.g. cles a conserver).
@@ -206,24 +207,41 @@ impl SymmetricEncryptionHandler {
     }
 
     /// Prepare the bootstrap Ksym configuration entries (DB doc §1.2):
-    /// - **CA entry**: wrapped for the **system backup public key** (X448,
-    ///   fetched from CoreTopologie — fail closed D-021). The CA entry is the
-    ///   offline recovery artifact: only the backup private key holder can
-    ///   decrypt it (D-022 restore path).
-    /// - **Local entry**: wrapped for this instance's own X-Key
-    ///   (`private_encryption_key`) — runtime-decryptable at startup.
+    /// - **CA entry** (version 3, D-037): **true hybrid wrap** for the system
+    ///   backup public key (X448 + ML-KEM-1024, fetched from CoreTopologie —
+    ///   fail closed D-021). The CA entry is the offline recovery artifact:
+    ///   decryption requires **both** backup private keys (D-022 restore path).
+    /// - **Local entry** (version 2): wrapped for this instance's own X-Key
+    ///   (`private_encryption_key`) — runtime-decryptable at startup. Stays
+    ///   classical-only until certificates carry the X-PQC extension
+    ///   (OID 1.2.3.4.8) — see `docs/keymaster_review_20261209.md` §5.2.
     pub async fn prepare_config_entries(
         &self,
         outbound: &MessageOutboundFacade,
     ) -> Result<(DocumentCleRechiffrage, DocumentCleRechiffrage), CommonError> {
-        // CA entry: system backup public key (X448). The fetch validates
-        // `algo_classical == "x448"` fail-closed (§11.4 gate); the PKey is
-        // constructed from the response material, never hard-coded.
+        // CA entry: system backup public key (X448 + ML-KEM-1024). The fetch
+        // validates `algo_classical == "x448"` fail-closed (§11.4 gate) and
+        // cross-checks `backupKeyId` locally; both public halves and the key
+        // id come from the response material, never hard-coded.
         let backup = recuperer_cle_publique_backup(outbound).await?;
         let backup_x_pub = PKey::public_key_from_raw_bytes(&backup.pub_key_classical_raw, Id::X448)
             .map_err(|e| CommonError::String(format!("prepare_config_entries: cle X448 de backup invalide : {:?}", e)))?;
 
-        let ca_entry = self.preparer_entree(&backup_x_pub, KEY_CA, "CA", None)?;
+        let ksym = {
+            let guard = self.cle_symmetrique.lock().expect("lock");
+            match guard.as_ref() {
+                Some(ks) => ks.clone(),
+                _ => return Err(CommonError::Str("prepare_config_entries: no Ksym key loaded"))?,
+            }
+        };
+
+        let ca_entry = ksym_storage::preparer_entree_configuration_ca(
+            &ksym,
+            &backup_x_pub,
+            &backup.pub_key_pq_raw,
+            &backup.algo_pq,
+            &backup.backup_key_id,
+        )?;
         let local_entry = self.preparer_entree_locale()?;
 
         Ok((ca_entry, local_entry))

@@ -2703,8 +2703,8 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "millegrilles_common_rust"
-version = "2026.8.16"
-source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?branch=x25519_refact2026#d705d79783937a1cb378c3f890a708f52a4433dd"
+version = "2026.8.17"
+source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?branch=x25519_refact2026#1623f8eecc5f6c8d8d9eec57de103b745a0c7eb4"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -2746,7 +2746,7 @@ dependencies = [
 [[package]]
 name = "millegrilles_cryptographie"
 version = "2026.8.2"
-source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?branch=x25519_refact2026#0cf09949189557656f4adb014725f1f0c724fa40"
+source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?branch=x25519_refact2026#a83ba200933356e9bddc552403e553d8d24b8059"
 dependencies = [
  "base64 0.23.1",
  "blake2",
