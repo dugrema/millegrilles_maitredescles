@@ -27,7 +27,11 @@ pub fn v2_only_mode() -> bool {
 }
 
 pub const DOMAINE_NOM: &str = "MaitreDesCles";
-pub const NOM_COLLECTION_CONFIGURATION: &str = "MaitreDesCles/configuration";
+/// Collection portant les entrées Ksym (clé symétrique wrappée) — entrée
+/// `local` (wrap X-Key de l'instance) et entrée `backup` (wrap hybride pour
+/// la cle de backup système). Anciennement `MaitreDesCles/configuration`
+/// (rename migration: `flow/migration.rs::renommer_collection_ksym`).
+pub const NOM_COLLECTION_KSYM: &str = "MaitreDesCles/ksym";
 pub const INDEX_CLES_HACHAGE_BYTES: &str = "index_hachage_bytes";
 pub const INDEX_CLE_ID: &str = "index_cle_id";
 /// structfix (D-033, DB doc §2.2/§5.3): identifiant metier unique `keyId` —

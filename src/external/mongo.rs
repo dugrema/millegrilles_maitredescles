@@ -132,7 +132,7 @@ pub async fn create_index_mongodb_symmetric(db: &dyn MongoDao) -> Result<(), Com
         Some(IndexOptions { nom_index: Some(String::from(INDEX_SYMMETRIC_READY)), unique: false })
     ).await?;
 
-    db.create_index(NOM_COLLECTION_CONFIGURATION,
+    db.create_index(NOM_COLLECTION_KSYM,
         vec!(
             ChampIndex { nom_champ: String::from("type"), direction: 1 },
             ChampIndex { nom_champ: String::from("instance_id"), direction: 1 },
@@ -286,7 +286,7 @@ pub async fn get_symmetric_backup_key<M>(
 ) -> Result<Option<DocumentCleRechiffrage>, CommonError> where M: MongoDaoTyped {
     let filtre = doc!{"type": KEY_BACKUP};
     let collection =
-        mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_CONFIGURATION)?;
+        mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_KSYM)?;
     Ok(collection.find_one(filtre).await?)
 }
 
@@ -320,7 +320,7 @@ pub async fn prepare_symmetric_key<M>(
     }
 
     let collection =
-        mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_CONFIGURATION)?;
+        mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_KSYM)?;
 
     let fingerprint = private_key.fingerprint()?;
     let filtre = doc!{
@@ -385,7 +385,7 @@ async fn generer_nouvelle_cle_symmetrique<M>(
     let mut session = mongo.get_session().await?;
     session.start_transaction().await?;
 
-    let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+    let collection = mongo.get_collection(NOM_COLLECTION_KSYM)?;
 
     // Delete existing Ksym config entries (backup entry + this instance's local
     // rows, any fingerprint)
@@ -425,7 +425,7 @@ pub async fn save_symmetric_decryption_keys(
     mut session: Option<&mut ClientSession>,
     keys: Vec<DocumentCleRechiffrage>,
 ) -> Result<(), CommonError> {
-    let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+    let collection = mongo.get_collection(NOM_COLLECTION_KSYM)?;
     for key in keys {
         let mut op = collection.insert_one(bson::serialize_to_document(&key)?);
         if let Some(session) = session.as_mut() {
@@ -714,8 +714,8 @@ pub async fn reparer_ksym_depuis_entre_cle_backup(
     decryption: &SymmetricEncryptionHandler,
     backup_keys: &BackupPrivateKeys,
 ) -> Result<(), CommonError> {
-    let config_collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
-    let backup_row = config_collection.find_one(doc!{"type": KEY_BACKUP}).await?;
+    let collection_ksym = mongo.get_collection(NOM_COLLECTION_KSYM)?;
+    let backup_row = collection_ksym.find_one(doc!{"type": KEY_BACKUP}).await?;
     let backup_info = match backup_row {
         Some(inner) => inner,
         None => {
@@ -757,7 +757,7 @@ pub async fn reparer_ksym_depuis_entre_cle_backup(
     // (any fingerprint: rows from previous certificates are inert, the lookup
     // is fingerprint-exact, but they would accumulate; the unique pk index
     // (type, instance_id, fingerprint) would also reject a blind insert on
-    // re-repair — the configuration collection is not truncated on restore).
+    // re-repair — the ksym collection is not truncated on restore).
     // Delete + insert in one transaction.
     let filtre_local = doc!{
         "type": KEY_LOCAL,
@@ -767,12 +767,12 @@ pub async fn reparer_ksym_depuis_entre_cle_backup(
     session.start_transaction().await?;
 
     let local_doc = bson::serialize_to_document(&local_entry)?;
-    if let Err(e) = config_collection.delete_many(filtre_local).session(&mut session).await {
+    if let Err(e) = collection_ksym.delete_many(filtre_local).session(&mut session).await {
         error!("reparer_ksym: Error deleting stale local Ksym entries: {:?}", e);
         session.abort_transaction().await?;
         return Err(CommonError::String(format!("Ksym repair delete failed: {:?}", e)));
     }
-    if let Err(e) = config_collection.insert_one(local_doc).session(&mut session).await {
+    if let Err(e) = collection_ksym.insert_one(local_doc).session(&mut session).await {
         error!("reparer_ksym: Error saving local Ksym entry: {:?}", e);
         session.abort_transaction().await?;
         return Err(CommonError::String(format!("Ksym repair save failed: {:?}", e)));

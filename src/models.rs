@@ -577,7 +577,7 @@ impl RowCleCaV2 {
     }
 }
 
-/// Document `MaitreDesCles/configuration` (DB doc §1.2, issue 9) — format
+/// Document `MaitreDesCles/ksym` (DB doc §1.2, issue 9) — format
 /// plat, matériel binaire en **BinData** (aucun encodage string). Deux types
 /// d'entrées, discriminés par `version`:
 ///
@@ -586,8 +586,9 @@ impl RowCleCaV2 {
 ///   `chiffrer_asymmetrique_x_large`) + liaison d'intégrité PQC
 ///   (`pqc_key.ct` / `pqc_key.ss`, encapsulation pour la cle ML-KEM du Ksym
 ///   lui-même — warn-only).
-/// - **CA** (version 3, D-037): wrap **hybride véritable** vers la cle de
-///   backup système — `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)`,
+/// - **backup** (version 3, D-037; anciennement etiquete `CA`): wrap
+///   **hybride véritable** vers la cle de backup système —
+///   `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)`,
 ///   le déchiffrement requiert **les deux** clefs privées de backup
 ///   (fail-closed par construction). Blob `enc_key` au format
 ///   `[eph_pub_x448][nonce: 12][ct+tag]`, `pqc_key` ne porte que `ct` (le
@@ -604,7 +605,7 @@ pub struct DocumentCleRechiffrage {
     pub type_: String,
     pub instance_id: String,
     pub fingerprint: Option<String>,
-    /// Marqueur de format — `2` (locale, DB doc §1.4), `3` (CA hybride, D-037).
+    /// Marqueur de format — `2` (locale, DB doc §1.4), `3` (backup hybride, D-037).
     pub version: i32,
     /// Wrap du Ksym sérialisé — BinData. Format compacté selon la version:
     /// v2 `[eph_pub][nonce: 24][ct+tag]` (`chiffrer_asymmetrique_x_large`),

@@ -22,11 +22,13 @@
 //! half-migrated rows behind would mean the new read paths skip key material
 //! with no visible cause.
 //!
-//! **Not covered** (separate phase): `MaitreDesCles/configuration` Ksym
+//! **Not covered** (separate phase): `MaitreDesCles/ksym` Ksym
 //! flattening (DB doc §1.2 — already flat since D-037; the `CA` → `backup`
 //! entry-type rename IS covered here, see [`migrer_configuration_backup`]).
+//! The collection itself was renamed `configuration` → `ksym`
+//! ([`renommer_collection_ksym`], 2026-12-11).
 
-use crate::constants::{CHAMP_CLE_ID, CHAMP_KEY_ID, NOM_COLLECTION_CA_CLES, NOM_COLLECTION_CONFIGURATION, NOM_COLLECTION_SYMMETRIQUE_CLES};
+use crate::constants::{CHAMP_CLE_ID, CHAMP_KEY_ID, NOM_COLLECTION_CA_CLES, NOM_COLLECTION_KSYM, NOM_COLLECTION_SYMMETRIQUE_CLES};
 use millegrilles_common_rust::bson::{self, doc, Bson, Document};
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{b64url_decode, b64url_encode};
@@ -38,12 +40,16 @@ use millegrilles_common_rust::tracing::info;
 
 /// Run all structfix migrations. Called at startup before index creation.
 pub async fn migrer_structfix(mongo: &dyn MongoDao) -> Result<(), CommonError> {
+    // 1. Rename physique de la collection Ksym (configuration → ksym) — doit
+    //    preceder toutes les migrations qui operent sur son contenu.
+    let collection_renommee = renommer_collection_ksym(mongo).await?;
+
     let ca_count = migrer_ca_cles(mongo).await?;
     let sym_count = migrer_symmetric_cles(mongo).await?;
     let config_count = migrer_configuration_backup(mongo).await?;
 
-    if ca_count > 0 || sym_count > 0 || config_count > 0 {
-        info!("migrer_structfix Migration terminee: {} lignes CA/cles, {} lignes cles, {} entrees configuration reecrites", ca_count, sym_count, config_count);
+    if collection_renommee || ca_count > 0 || sym_count > 0 || config_count > 0 {
+        info!("migrer_structfix Migration terminee: collection Ksym renamee={}, {} lignes CA/cles, {} lignes cles, {} entrees configuration reecrites", collection_renommee, ca_count, sym_count, config_count);
     } else {
         info!("migrer_structfix Aucune ligne a migrer (schema deja structure)");
     }
@@ -51,7 +57,54 @@ pub async fn migrer_structfix(mongo: &dyn MongoDao) -> Result<(), CommonError> {
     Ok(())
 }
 
-/// `MaitreDesCles/configuration` — rename de l'entree de recuperation Ksym
+/// `MaitreDesCles/configuration` → `MaitreDesCles/ksym` — rename physique
+/// (commande `renameCollection`) de la collection portant les entrees Ksym.
+///
+/// Vocabulaire: la collection ne contient que la cle symétrique wrappée et
+/// ses entrees de protection (`local` / `backup`) — le nom generique
+/// `configuration` ne decrivait rien et entrait en collision avec les
+/// notions de configuration d'instance. Les index (dont l'index unique `pk`
+/// sur type/instance_id/fingerprint) suivent la collection renommees.
+///
+/// Idempotent: sans effet si l'ancienne collection n'existe plus (rename
+/// deja effectue) ou si le systeme est vierge. **Erreur** si les DEUX
+/// existent — resolution manuelle requise plutot que suppression
+/// silencieuse de donnees.
+async fn renommer_collection_ksym(mongo: &dyn MongoDao) -> Result<bool, CommonError> {
+    const ANCIENNE: &str = "MaitreDesCles/configuration";
+
+    if !collection_existe(mongo, ANCIENNE).await? {
+        return Ok(false); // deja renommee, ou systeme vierge
+    }
+    if collection_existe(mongo, NOM_COLLECTION_KSYM).await? {
+        return Err(CommonError::String(format!(
+            "renommer_collection_ksym: les collections '{}' et '{}' existent toutes les deux — resolution manuelle requise (fusionner puis supprimer l'ancienne)",
+            ANCIENNE, NOM_COLLECTION_KSYM)));
+    }
+
+    mongo.rename_collection(ANCIENNE, NOM_COLLECTION_KSYM, false).await?;
+    info!("renommer_collection_ksym Collection '{}' renamee en '{}'", ANCIENNE, NOM_COLLECTION_KSYM);
+    Ok(true)
+}
+
+/// presence d'une collection (listCollections filtre — ne cote pas les
+/// collections inexistantes, contrairement a un simple count).
+async fn collection_existe(mongo: &dyn MongoDao, nom: &str) -> Result<bool, CommonError> {
+    let database = mongo.get_database()?;
+    let resultat = database.run_command(doc! {
+        "listCollections": 1,
+        "nameOnly": true,
+        "filter": doc! { "name": nom },
+    }).await?;
+    let premier_lot = resultat
+        .get_document("cursor")
+        .map_err(|_| CommonError::Str("collection_existe: reponse inattendue (cursor absent)"))?
+        .get_array("firstBatch")
+        .map_err(|_| CommonError::Str("collection_existe: reponse inattendue (firstBatch absent)"))?;
+    Ok(!premier_lot.is_empty())
+}
+
+/// `MaitreDesCles/ksym` — rename de l'entree de recuperation Ksym
 /// `type: "CA"` → `type: "backup"` (+ `instance_id: "backup"`).
 ///
 /// Artefact historique: l'entree est nee comme « Ksym chiffré pour la cle
@@ -71,7 +124,7 @@ pub async fn migrer_structfix(mongo: &dyn MongoDao) -> Result<(), CommonError> {
 /// porte `fingerprint: null` et ne peut pas entrer en collision avec les
 /// lignes locales.
 async fn migrer_configuration_backup(mongo: &dyn MongoDao) -> Result<usize, CommonError> {
-    let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+    let collection = mongo.get_collection(NOM_COLLECTION_KSYM)?;
     let resultat = collection.update_many(
         doc! { "type": "CA" },
         doc! { "$set": { "type": "backup", "instance_id": "backup" } },

@@ -845,7 +845,7 @@ async fn certificate_rotation(
         let mut session = mongo.get_session().await?;
         session.start_transaction().await?;
 
-        let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+        let collection = mongo.get_collection(NOM_COLLECTION_KSYM)?;
         let filtre_stale = doc! { "type": KEY_LOCAL, "instance_id": instance_id.as_str() };
         if let Err(e) = collection.delete_many(filtre_stale).session(&mut session).await {
             session.abort_transaction().await?;
