@@ -17,9 +17,3 @@ serde = { version = "1.0.229", features = ["derive"] }
 clap = "4.6.6"
 clap_derive = "4.6.4"
 rpassword = "7.5.4"
-
-# LOCAL DEV ONLY — do not commit: build against the local cryptographie checkout
-# (ksym hardening: cert↔runtime key correspondence check). Remove once the
-# change is tagged and published.
-[patch."https://git.maple.maceroc.com/millegrilles_cryptographie.git"]
-millegrilles_cryptographie = { path = "/home/mathieu/RustroverProjects/millegrilles_cryptographie" }
