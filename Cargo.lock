@@ -45,6 +45,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1235,7 +1236,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.10",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2736,8 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "millegrilles_cryptographie"
-version = "2026.8.2"
-source = "git+https://git.maple.maceroc.com/millegrilles_cryptographie.git?tag=2026.8-release#a83ba200933356e9bddc552403e553d8d24b8059"
+version = "2026.9.1"
 dependencies = [
  "base64 0.23.1",
  "blake2",
@@ -2766,7 +2766,7 @@ dependencies = [
 
 [[package]]
 name = "millegrilles_maitredescles"
-version = "2026.8.1"
+version = "2026.9.1"
 dependencies = [
  "clap",
  "clap_derive",
@@ -4597,7 +4597,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
