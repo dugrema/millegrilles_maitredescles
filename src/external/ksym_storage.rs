@@ -46,12 +46,13 @@ use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{
     chiffrer_payload_backup, dechiffrer_payload_backup,
 };
+use millegrilles_common_rust::millegrilles_cryptographie::cle_x;
 use millegrilles_common_rust::millegrilles_cryptographie::kem::MlkemParam;
 use millegrilles_common_rust::millegrilles_cryptographie::ksym::{
     CleSecreteHybride, encapsuler_ksym, decapsuler_ksym,
     chiffrer_asymmetrique_x_large, dechiffrer_asymmetrique_x_large,
 };
-use millegrilles_common_rust::openssl::pkey::{Id, PKey, PKeyRef, Private, Public};
+use millegrilles_common_rust::openssl::pkey::{HasPublic, PKey, PKeyRef, Private, Public};
 use millegrilles_common_rust::tracing::{error, info, warn};
 
 use crate::external::mongo::KEY_BACKUP;
@@ -74,12 +75,10 @@ pub const VERSION_FORMAT_BACKUP_HYBRIDE: i32 = 3;
 
 /// Nom de l'algorithme classique d'une cle X — estampillé depuis le matériel
 /// de la cle lui-même (jamais codé en dur aval; champ `enc_algo`, DB doc §1.2).
-fn algo_cle_x(id: Id) -> Result<&'static str, CommonError> {
-    match id {
-        Id::X25519 => Ok("x25519"),
-        Id::X448 => Ok("x448"),
-        _ => Err(CommonError::Str("ksym_storage: la cle de wrap doit etre X25519 ou X448")),
-    }
+/// Detection via [`cle_x::algo_depuis_cle`] (X25519, X448, P-384, P-521 — les
+/// courbes EC sont discrminees par le groupe).
+fn algo_cle_x<T: HasPublic>(cle: &PKeyRef<T>) -> Result<&'static str, CommonError> {
+    Ok(cle_x::algo_depuis_cle(cle)?.nom())
 }
 
 // ─── Entry preparation ─────────────────────────────────────────────────────────
@@ -105,7 +104,7 @@ pub fn preparer_entree_configuration(
 
     // Classical path: wrap for the recipient X key (curve dispatched from the
     // key; algorithm name stamped from the key material).
-    let enc_algo = algo_cle_x(destinataire_x_pub.id())?.to_string();
+    let enc_algo = algo_cle_x(destinataire_x_pub)?.to_string();
     let enc_key = chiffrer_asymmetrique_x_large(&serialized, destinataire_x_pub)
         .map_err(|e| CommonError::String(format!("ksym_storage: echec du wrap classique : {:?}", e)))?;
 
@@ -152,7 +151,7 @@ pub fn preparer_entree_configuration_backup(
 
     // Hybrid wrap (§11.3): ephemeral X448 ECDH + ML-KEM encapsulation for the
     // backup public keys; the AEAD key is derived from BOTH shared secrets.
-    let enc_algo = algo_cle_x(backup_x_pub.id())?.to_string();
+    let enc_algo = algo_cle_x(backup_x_pub)?.to_string();
     let chiffre = chiffrer_payload_backup(&serialized, backup_x_pub, backup_pq_pub_raw, pqc_algo)
         .map_err(|e| CommonError::String(format!("ksym_storage: echec du wrap hybride backup : {:?}", e)))?;
 
@@ -190,7 +189,7 @@ pub fn dechiffrer_entree_configuration(
     }
 
     // Sanity check: the persisted algorithm must match the recipient key curve.
-    let algo_attendu = algo_cle_x(destinataire_x_priv.id())?;
+    let algo_attendu = algo_cle_x(destinataire_x_priv)?;
     if doc.enc_algo != algo_attendu {
         return Err(CommonError::String(format!(
             "ksym_storage: enc_algo '{}' inattendu pour cette cle (attendu '{}')",
@@ -240,7 +239,7 @@ pub fn dechiffrer_entree_configuration_backup(
     }
 
     // Sanity check: the persisted algorithm must match the backup key.
-    let algo_attendu = algo_cle_x(backup_x_priv.id())?;
+    let algo_attendu = algo_cle_x(backup_x_priv)?;
     if doc.enc_algo != algo_attendu {
         return Err(CommonError::String(format!(
             "ksym_storage: enc_algo '{}' inattendu pour cette cle (attendu '{}')",

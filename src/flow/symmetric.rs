@@ -18,8 +18,9 @@ use millegrilles_common_rust::messages_generiques::MessageCedule;
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::FormatChiffrage;
 use millegrilles_common_rust::millegrilles_cryptographie::maitredescles::SignatureDomainesVersion;
 use millegrilles_common_rust::millegrilles_cryptographie::messages_structs::MessageKind;
-use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoCleX, EnveloppeCertificat};
+use millegrilles_common_rust::millegrilles_cryptographie::x509::EnveloppeCertificat;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree;
+use millegrilles_common_rust::millegrilles_cryptographie::cle_x;
 use millegrilles_common_rust::mongo_dao::{MongoDao, MongoDaoImpl, MongoDaoTyped};
 use millegrilles_common_rust::tokio::task::JoinSet;
 use millegrilles_common_rust::tracing::{debug, error, info, warn};
@@ -33,7 +34,7 @@ use millegrilles_common_rust::{bson, serde_json, tokio};
 use std::sync::Arc;
 use millegrilles_common_rust::bson::{doc, Document};
 use millegrilles_common_rust::millegrilles_cryptographie::x25519::dechiffrer_asymmetrique_ed25519;
-use millegrilles_common_rust::openssl::pkey::{Id, PKey, Private};
+use millegrilles_common_rust::openssl::pkey::{PKey, Private};
 use millegrilles_common_rust::tokio_stream::StreamExt;
 use millegrilles_common_rust::mongodb::options::{UpdateOneModel, WriteModel};
 use millegrilles_common_rust::v3::models::{BackupPrivateKeys, ErrorMessage};
@@ -823,11 +824,9 @@ async fn certificate_rotation(
     // certificat. Fail closed si absente (portage V2-only, D-029).
     let x_key = enveloppe.get_x_key()?.ok_or_else(|| CommonError::Str(
         "certificate_rotation: le nouveau certificat n'a pas d'extension X-Key (V2-only, DB doc §1.2)"))?;
-    let id = match x_key.algo {
-        AlgoCleX::X25519 => Id::X25519,
-        AlgoCleX::X448 => Id::X448,
-    };
-    let new_x_pub = PKey::public_key_from_raw_bytes(&x_key.bytes, id)
+    // Reconstruction adaptee a l'algorithme (X25519, X448, P-384, P-521 —
+    // les courbes EC passent par le codec de point SEC1, voir cle_x).
+    let new_x_pub = cle_x::pkey_publique_depuis_brut(x_key.algo, &x_key.bytes)
         .map_err(|e| CommonError::String(format!("certificate_rotation: cle publique X-Key invalide : {:?}", e)))?;
 
     // Encrypt the key for the new certificate (flat format, DB doc §1.2)

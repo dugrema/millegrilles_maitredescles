@@ -8,6 +8,7 @@ use millegrilles_common_rust::chacha20poly1305::{KeyInit, XChaCha20Poly1305};
 use millegrilles_common_rust::constantes::RolesCertificats;
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::CleSecrete;
+use millegrilles_common_rust::millegrilles_cryptographie::cle_x;
 use millegrilles_common_rust::millegrilles_cryptographie::ksym::CleSecreteHybride;
 use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoClePQ, AlgoCleX, EnveloppePrivee};
 use millegrilles_common_rust::multibase;
@@ -117,19 +118,17 @@ impl SymmetricEncryptionHandler {
         Ok(self.enveloppe_privee.fingerprint()?)
     }
 
-    /// Cle publique X (X25519/X448) de cette instance — dérivée de la cle
-    /// privée de chiffrement de l'enveloppe (`private_encryption_key`,
-    /// extension X-Key OID 1.2.3.4.7). Destination des entrées de
-    /// configuration locales (DB doc §1.2).
+    /// Cle publique X de cette instance (X25519, X448, P-384 ou P-521) —
+    /// dérivée de la cle privée de chiffrement de l'enveloppe
+    /// (`private_encryption_key`, extension X-Key OID 1.2.3.4.7). Destination
+    /// des entrées de configuration locales (DB doc §1.2).
     pub fn cle_x_publique(&self) -> Result<PKey<Public>, CommonError> {
-        let cle_privee = &self.enveloppe_privee.private_encryption_key.key;
-        let id = cle_privee.id();
-        if id != Id::X25519 && id != Id::X448 {
-            return Err(CommonError::String(format!(
-                "cle_x_publique: private_encryption_key n'est pas une cle ECDH (id {:?})", id)));
-        }
-        let pub_raw = cle_privee.raw_public_key()?;
-        PKey::public_key_from_raw_bytes(&pub_raw, id)
+        let private_encryption = &self.enveloppe_privee.private_encryption_key;
+        let algo = private_encryption.algo;
+        // Extraction adaptee a l'algorithme — les cles EC (P-384/P-521)
+        // n'ont pas d'encodage raw OpenSSL (point SEC1 X||Y).
+        let pub_raw = cle_x::cle_publique_brute(private_encryption.key.as_ref(), algo)?;
+        cle_x::pkey_publique_depuis_brut(algo, &pub_raw)
             .map_err(|e| CommonError::String(format!("cle_x_publique: cle publique invalide : {:?}", e)))
     }
 
