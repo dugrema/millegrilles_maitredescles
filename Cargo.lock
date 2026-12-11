@@ -45,7 +45,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "serde",
@@ -1236,7 +1235,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2695,8 +2694,8 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "millegrilles_common_rust"
-version = "2026.8.19"
-source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?tag=2026.8-release#5a02d896835acb719e67485a08df586a66af7793"
+version = "2026.9.1"
+source = "git+https://git.maple.maceroc.com/millegrilles_common_rust.git?branch=keymaster_ksym_pqc#a3854a093846c9a288c8d8e1fc2023ee8377a13a"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -4597,7 +4596,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
