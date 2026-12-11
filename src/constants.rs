@@ -48,7 +48,7 @@ pub const REQUEST_KEYS_FOR_CA: &str = "requestKeysForCa";
 // pub const COMMANDE_SAUVEGARDER_CLE: &str = "sauvegarderCle";
 pub const COMMANDE_CONFIRMER_CLES_SUR_CA: &str = "confirmerClesSurCa";
 // COMMANDE_CLE_SYMMETRIQUE ("cleSymmetrique") supprimé — structfix issue 9:
-// médiation Coup D'Oeil cryptographiquement impossible (entrée CA wrappée
+// médiation Coup D'Oeil cryptographiquement impossible (entrée backup wrappée
 // pour la cle de backup système, DB doc §1.2, D-035).
 pub const COMMAND_CERTIFICATE_ROTATION: &str = "rotationCertificat";
 

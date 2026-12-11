@@ -154,7 +154,7 @@ pub fn init_symmetric_queues(config: &dyn ConfigService, mq: &MessagingServiceIm
             ConfigRoutingExchange { routing_key: format!("commande.{}.{}.{}", DOMAINE_NOM, fingerprint_pk, COMMAND_CERTIFICATE_ROTATION), exchange: Securite::L3Protege },
             // structfix issue 9 (DB doc §1.2): les bindings `cleSymmetrique`
             // (médiation Coup D'Oeil) et `migrerCleSymmetriqueHybride` sont
-            // supprimés — commandes obsolètes (l'entrée CA est wrappée pour la
+            // supprimés — commandes obsolètes (l'entrée backup est wrappée pour la
             // cle de backup système, indéchiffrable par un admin; le Ksym est
             // toujours hybride).
         ],

@@ -232,7 +232,7 @@ impl MaitreDesClesSymmetricServiceImpl {
 
     /// Repair the keys after a database restoration.
     ///
-    /// D-037: la réparation du Ksym passe par l'entrée CA (version 3) — wrap
+    /// D-037: la réparation du Ksym passe par l'entrée backup (version 3) — wrap
     /// hybride véritable pour les cles de backup système (X448 + ML-KEM-1024):
     /// **les deux** cles privées de backup sont requises (D-022). Le chemin
     /// « master key » (Ed25519) ne subsiste que pour la réparation des lignes
@@ -245,15 +245,15 @@ impl MaitreDesClesSymmetricServiceImpl {
         master_key: Option<&PKey<Private>>,
         backup_keys: Option<&BackupPrivateKeys>,
     ) -> Result<(), CommonError> {
-        // 1. Ksym — recharge depuis l'entrée CA (backup X448) si non chargé.
+        // 1. Ksym — recharge depuis l'entrée backup (backup X448) si non chargé.
         if ! self.decryption.is_ready() {
             match backup_keys {
                 Some(backup_keys) => {
-                    reparer_ksym_depuis_entre_cle_ca(self.mongo.as_ref(), self.decryption.as_ref(), backup_keys).await?;
+                    reparer_ksym_depuis_entre_cle_backup(self.mongo.as_ref(), self.decryption.as_ref(), backup_keys).await?;
                 },
                 None => {
                     return Err(CommonError::Str(
-                        "reparer_cles: Ksym non chargé et aucune cle privée de backup fournie — impossible de déchiffrer l'entrée CA (DB doc §1.2)"));
+                        "reparer_cles: Ksym non chargé et aucune cle privée de backup fournie — impossible de déchiffrer l'entrée backup (DB doc §1.2)"));
                 },
             }
         }
@@ -317,7 +317,7 @@ async fn ticker_job_symmetric(
 
     if minute % 2 == 0 {
         if ! decryption.is_ready() {
-            // D-037: pas de médiation runtime — l'entrée CA est wrappée pour les
+            // D-037: pas de médiation runtime — l'entrée backup est wrappée pour les
             // cles de backup système (X448 + ML-KEM-1024); la récupération
             // nécessite le flux de restauration avec les deux cles privées de
             // backup (D-022).
@@ -513,10 +513,10 @@ pub async fn symmetric_init_tasks(
         },
         Err(e) => {
             // An error here usually means there is no symmetric key available for the certificate.
-            // structfix issue 9 (DB doc §1.2): l'entrée CA est wrappée pour la cle de backup
-            // système (X448) — le runtime ne peut pas la déchiffrer. La récupération passe par
-            // le flux de restauration avec les cles privées de backup (D-022); la médiation
-            // « Coup D'Oeil » (CommandeCleSymmetrique) est supprimée.
+            // structfix issue 9 (DB doc §1.2): l'entrée backup est wrappée pour la cle de backup
+            // système (X448 + ML-KEM-1024) — le runtime ne peut pas la déchiffrer. La récupération
+            // passe par le flux de restauration avec les cles privées de backup (D-022); la
+            // médiation « Coup D'Oeil » (CommandeCleSymmetrique) est supprimée.
             warn!("Error loading symmetric key : {} — si cela persiste, restaurer avec les cles privées de backup (D-022)", e);
         }
     }
@@ -714,7 +714,7 @@ async fn route_instance_command(
         COMMANDE_RECHIFFRER_BATCH => save_key_batch(chiffrage, decryption, outbound, mongo, message).await,
         COMMAND_CERTIFICATE_ROTATION => certificate_rotation(decryption, outbound, mongo, message).await,
         // structfix issue 9 (DB doc §1.2): `cleSymmetrique` (médiation Coup D'Oeil)
-        // et `migrerCleSymmetriqueHybride` sont supprimés — l'entrée CA est
+        // et `migrerCleSymmetriqueHybride` sont supprimés — l'entrée backup est
         // wrappée pour la cle de backup système (X448), indéchiffrable par un
         // admin; la récupération passe par le flux de restauration (D-022) et le
         // Ksym est toujours hybride (rien à migrer).
@@ -835,8 +835,31 @@ async fn certificate_rotation(
         &new_x_pub, KEY_LOCAL, instance_id.as_str(), Some(fingerprint.as_str()),
     )?;
 
-    // Save key for new certificate
-    if let Err(e) = save_symmetric_decryption_keys(mongo, None, vec![entry]).await {
+    // Save the key for the new certificate — H3 (review 2026-12-09 F5):
+    // delete the stale local rows first (same instance_id, different
+    // fingerprint — rows from previous certificates are inert, the startup
+    // lookup is fingerprint-exact, but they would accumulate across
+    // rotations). Delete + insert in one transaction.
+    let entry_doc = bson::serialize_to_document(&entry)?;
+    let save_result: Result<(), CommonError> = async {
+        let mut session = mongo.get_session().await?;
+        session.start_transaction().await?;
+
+        let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+        let filtre_stale = doc! { "type": KEY_LOCAL, "instance_id": instance_id.as_str() };
+        if let Err(e) = collection.delete_many(filtre_stale).session(&mut session).await {
+            session.abort_transaction().await?;
+            return Err(CommonError::String(format!("certificate_rotation: delete stale local entries failed: {:?}", e)));
+        }
+        if let Err(e) = collection.insert_one(entry_doc).session(&mut session).await {
+            session.abort_transaction().await?;
+            return Err(CommonError::String(format!("certificate_rotation: save failed: {:?}", e)));
+        }
+        session.commit_transaction().await?;
+        Ok(())
+    }.await;
+
+    if let Err(e) = save_result {
         error!("certificate_rotation Error saving key: {:?}", e);
         outbound.respond(wrapper.delivery_info, ErrorMessage {
             ok: false,

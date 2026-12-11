@@ -23,10 +23,10 @@
 //! with no visible cause.
 //!
 //! **Not covered** (separate phase): `MaitreDesCles/configuration` Ksym
-//! flattening (DB doc §1.2 — requires the classical-path algorithm decision
-//! Ed25519 → X448 + admin repair-flow coordination).
+//! flattening (DB doc §1.2 — already flat since D-037; the `CA` → `backup`
+//! entry-type rename IS covered here, see [`migrer_configuration_backup`]).
 
-use crate::constants::{CHAMP_CLE_ID, CHAMP_KEY_ID, NOM_COLLECTION_CA_CLES, NOM_COLLECTION_SYMMETRIQUE_CLES};
+use crate::constants::{CHAMP_CLE_ID, CHAMP_KEY_ID, NOM_COLLECTION_CA_CLES, NOM_COLLECTION_CONFIGURATION, NOM_COLLECTION_SYMMETRIQUE_CLES};
 use millegrilles_common_rust::bson::{self, doc, Bson, Document};
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{b64url_decode, b64url_encode};
@@ -40,14 +40,47 @@ use millegrilles_common_rust::tracing::info;
 pub async fn migrer_structfix(mongo: &dyn MongoDao) -> Result<(), CommonError> {
     let ca_count = migrer_ca_cles(mongo).await?;
     let sym_count = migrer_symmetric_cles(mongo).await?;
+    let config_count = migrer_configuration_backup(mongo).await?;
 
-    if ca_count > 0 || sym_count > 0 {
-        info!("migrer_structfix Migration terminee: {} lignes CA/cles, {} lignes cles reecrites", ca_count, sym_count);
+    if ca_count > 0 || sym_count > 0 || config_count > 0 {
+        info!("migrer_structfix Migration terminee: {} lignes CA/cles, {} lignes cles, {} entrees configuration reecrites", ca_count, sym_count, config_count);
     } else {
         info!("migrer_structfix Aucune ligne a migrer (schema deja structure)");
     }
 
     Ok(())
+}
+
+/// `MaitreDesCles/configuration` — rename de l'entree de recuperation Ksym
+/// `type: "CA"` → `type: "backup"` (+ `instance_id: "backup"`).
+///
+/// Artefact historique: l'entree est nee comme « Ksym chiffré pour la cle
+/// Ed25519 de la **CA racine** » (récupération via la CA — la médiation
+/// «Coup D'Oeil» supprimée). Depuis D-035/D-037 elle est chiffrée pour la
+/// **cle de backup systeme** (X448 + ML-KEM-1024) et n'a plus rien à voir
+/// avec le certificat CA racine — et «CA» entre en collision avec le *rôle
+/// registry* du KeyMaster (`MaitreDesClesCAServiceImpl`,
+/// `MaitreDesCles/CA/cles`). Voir `docs/ksym_cert_driven_protection.md` §5.
+///
+/// Changement d'**etiquette seul**: le materiel de wrap est intact —
+/// supprimer ou regenerer l'entree orphelinerait le Ksym vivant (200k+
+/// lignes `cles` indéchiffrables sans restauration complete).
+///
+/// Idempotent: une seconde execution ne matche rien. Compatibilite avec
+/// l'index unique `pk` (type, instance_id, fingerprint): la ligne backup
+/// porte `fingerprint: null` et ne peut pas entrer en collision avec les
+/// lignes locales.
+async fn migrer_configuration_backup(mongo: &dyn MongoDao) -> Result<usize, CommonError> {
+    let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
+    let resultat = collection.update_many(
+        doc! { "type": "CA" },
+        doc! { "$set": { "type": "backup", "instance_id": "backup" } },
+    ).await?;
+    let modifiees = resultat.modified_count as usize;
+    if modifiees > 0 {
+        info!("migrer_configuration_backup {} entree(s) Ksym renommees 'CA' -> 'backup'", modifiees);
+    }
+    Ok(modifiees)
 }
 
 /// `MaitreDesCles/CA/cles` — V1 copy-up (keyId + version) et V2 unwrapping

@@ -64,7 +64,7 @@ async fn restore(
     );
 
     // Repair keys — structfix issue 9 (DB doc §1.2): la réparation du Ksym
-    // passe par l'entrée CA wrappée pour la cle de backup système (X448);
+    // passe par l'entrée backup wrappée pour la cle de backup système (X448);
     // les cles privées de backup sont requises (D-022). Le master key (CA
     // Ed25519) ne subsiste que pour la réparation des lignes V1 ca_cles
     // (D-026). Au moins un matériau est fourni (garanti par state.rs).

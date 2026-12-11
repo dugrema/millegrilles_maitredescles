@@ -20,7 +20,14 @@ use millegrilles_common_rust::v3::models::BackupPrivateKeys;
 use millegrilles_common_rust::bson;
 // DB / Index creation
 
-pub const KEY_CA: &str = "CA";
+/// Type d'entrée de configuration pour l'artefact de récupération Ksym wrappé
+/// pour la **cle de backup système** (X448 + ML-KEM-1024). Anciennement nommé
+/// `"CA"` (« Ksym chiffré pour la cle Ed25519 de la CA racine ») — sans rapport
+/// depuis D-035/D-037 avec le certificat CA racine, et en collision avec le
+/// *rôle registry* du KeyMaster (`MaitreDesClesCAServiceImpl`,
+/// `MaitreDesCles/CA/cles`). Le rename est effectué par la migration startup
+/// (`flow/migration.rs::migrer_configuration_backup`).
+pub const KEY_BACKUP: &str = "backup";
 pub const KEY_LOCAL: &str = "local";
 
 
@@ -274,28 +281,28 @@ pub async fn get_symmetric_keys<M>(
     Ok(cles)
 }
 
-pub async fn get_symmetric_ca_key<M>(
+pub async fn get_symmetric_backup_key<M>(
     mongo: &M
 ) -> Result<Option<DocumentCleRechiffrage>, CommonError> where M: MongoDaoTyped {
-    let filtre = doc!{"type": KEY_CA};
+    let filtre = doc!{"type": KEY_BACKUP};
     let collection =
         mongo.get_collection_typed::<DocumentCleRechiffrage>(NOM_COLLECTION_CONFIGURATION)?;
     Ok(collection.find_one(filtre).await?)
 }
 
 /// This loads a symmetric key from the database. If the key is not found, will generate a
-/// new symmetric key batch (CA and local) only when a CA key does not exist.
-/// Raises error when a CA key exists and no matching local key is found.
+/// new symmetric key batch (backup and local) only when a backup entry does not exist.
+/// Raises error when a backup entry exists and no matching local key is found.
 ///
 /// DB doc §1.2 / D-037: format plat, aucune variante legacy. L'entrée locale
 /// (version 2) se déchiffre avec la cle X de l'instance
-/// (`private_encryption_key`); l'entrée CA (version 3) est un wrap **hybride
-/// véritable** pour les cles de backup système (X448 + ML-KEM-1024 — le
-/// déchiffrement requiert les deux clefs privées, récupération hors-ligne
+/// (`private_encryption_key`); l'entrée backup (version 3) est un wrap
+/// **hybride véritable** pour les cles de backup système (X448 + ML-KEM-1024 —
+/// le déchiffrement requiert les deux clefs privées, récupération hors-ligne
 /// uniquement, D-022/D-037).
 ///
 /// `force_fresh` (--noresume, D-030): ignore any stored key, delete the existing Ksym
-/// config entries (CA + local) and generate a brand-new X448+ML-KEM-1024 hybrid key.
+/// config entries (backup + local) and generate a brand-new X448+ML-KEM-1024 hybrid key.
 /// Doubles as a security refresh — a compromised database never retains the ability to
 /// decrypt after a noresume restore.
 pub async fn prepare_symmetric_key<M>(
@@ -331,27 +338,28 @@ pub async fn prepare_symmetric_key<M>(
             Ok(())
         },
         None => {
-            // Check if a "CA" encrypted key is available for this instance
-            if get_symmetric_ca_key(mongo).await?.is_some() {
-                // CA key exists — l'entrée CA est wrappée pour la cle de backup
-                // système (X448, hors-ligne): le runtime ne peut pas la
-                // déchiffrer. La réparation passe par le flux de restauration
-                // avec les cles privées de backup (D-022).
+            // Check if a backup-encrypted entry is available
+            if get_symmetric_backup_key(mongo).await?.is_some() {
+                // Backup entry exists — l'entrée backup est wrappée pour la cle
+                // de backup système (X448 + ML-KEM, hors-ligne): le runtime ne
+                // peut pas la déchiffrer. La réparation passe par le flux de
+                // restauration avec les cles privées de backup (D-022).
                 return Err(CommonError::Str("prepare_symmetric_key Waiting for symmetric key — restore with the system backup private keys (D-022)"));
             }
 
-            info!("No CA decryption key found, this is a new system. Initializing new KeyMaster symmetric key (X448+ML-KEM-1024 hybrid).");
+            info!("No backup entry found, this is a new system. Initializing new KeyMaster symmetric key (X448+ML-KEM-1024 hybrid).");
             generer_nouvelle_cle_symmetrique(mongo, outbound, decryption, instance_id.as_str()).await
         }
     }
 }
 
 /// Generate a fresh X448+ML-KEM-1024 hybrid Ksym key, REPLACING any existing Ksym config
-/// entries (CA + local for this instance). Used for the virgin bootstrap and for the
+/// entries (backup + local for this instance). Used for the virgin bootstrap and for the
 /// `--noresume` re-bootstrap (D-030), where a brand-new key is mandatory.
 ///
-/// The CA entry is wrapped for the system backup public key (X448 — fetched from
-/// CoreTopologie, fail closed D-021); the local entry for this instance's X-Key.
+/// The backup entry is wrapped for the system backup public key (X448 + ML-KEM-1024 —
+/// fetched from CoreTopologie, fail closed D-021); the local entry for this instance's
+/// X-Key.
 ///
 /// The old entries are deleted and the new ones inserted **in the same transaction**, so a
 /// save failure rolls the delete back (the previous key stays intact) and the new key can
@@ -365,11 +373,12 @@ async fn generer_nouvelle_cle_symmetrique<M>(
     // Generate hybrid key (D-017.6)
     decryption.generer_nouvelle_cle()?;
 
-    // Prepare flat configuration entries (DB doc §1.2): CA (backup X448) + local (X-Key)
-    let (ca_entry, local_entry) = decryption.prepare_config_entries(outbound).await?;
+    // Prepare flat configuration entries (DB doc §1.2): backup (system backup
+    // key X448 + ML-KEM) + local (instance X-Key)
+    let (backup_entry, local_entry) = decryption.prepare_config_entries(outbound).await?;
 
-    debug!("Encrypted hybrid key\nCA : enc_algo {} (backup X448)\ninstance_id {} : enc_algo {} (X-Key)",
-        ca_entry.enc_algo, instance_id, local_entry.enc_algo
+    debug!("Encrypted hybrid key\nbackup : enc_algo {} (system backup key)\ninstance_id {} : enc_algo {} (X-Key)",
+        backup_entry.enc_algo, instance_id, local_entry.enc_algo
     );
 
     // Delete old + insert new atomically (single transaction)
@@ -378,10 +387,11 @@ async fn generer_nouvelle_cle_symmetrique<M>(
 
     let collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
 
-    // Delete existing Ksym config entries (CA + this instance's local rows, any fingerprint)
+    // Delete existing Ksym config entries (backup entry + this instance's local
+    // rows, any fingerprint)
     let filtre = doc!{
         "$or": vec![
-            doc!{ "type": KEY_CA },
+            doc!{ "type": KEY_BACKUP },
             doc!{ "type": KEY_LOCAL, "instance_id": instance_id },
         ]
     };
@@ -398,7 +408,7 @@ async fn generer_nouvelle_cle_symmetrique<M>(
     // undecryptable after restart. On failure, destroy the unpersisted
     // in-memory Ksym so the system fails closed instead of serving keys under
     // a key the database cannot reproduce.
-    if let Err(e) = save_symmetric_decryption_keys(mongo, Some(&mut session), vec![ca_entry, local_entry]).await {
+    if let Err(e) = save_symmetric_decryption_keys(mongo, Some(&mut session), vec![backup_entry, local_entry]).await {
         error!("prepare_symmetric_key Error saving keys: {:?}", e);
         session.abort_transaction().await?;
         decryption.detruire_ksym();
@@ -681,10 +691,10 @@ pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDec
     Ok(response)
 }
 
-/// Repair the symmetric key (Ksym) from the CA configuration entry using the
-/// **system backup private keys** (D-022).
+/// Repair the symmetric key (Ksym) from the backup configuration entry using
+/// the **system backup private keys** (D-022).
 ///
-/// D-037: l'entrée CA est un wrap **hybride véritable** (version 3) —
+/// D-037: l'entrée backup est un wrap **hybride véritable** (version 3) —
 /// `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)`; le déchiffrement
 /// requiert **les deux** clefs privées de backup (X448 + ML-KEM-1024),
 /// fail-closed par construction. Le `backupKeyId` de l'entrée est recoupé
@@ -694,61 +704,64 @@ pub async fn fetch_key_batch_db(mongo: &MongoDaoImpl, request: RequeteClesNonDec
 ///
 /// After loading the Ksym, saves a new local entry wrapped for the KeyMaster's
 /// own X-Key (runtime-decryptable). F2 (review 2026-12-09): any existing local
-/// row with the same identity is deleted first (delete + insert in one
-/// transaction) — the collection is not truncated on restore, so a blind
-/// insert would hit the unique `pk` index on re-repair.
-pub async fn reparer_ksym_depuis_entre_cle_ca(
+/// row is deleted first (delete + insert in one transaction) — the collection
+/// is not truncated on restore, so a blind insert would hit the unique `pk`
+/// index on re-repair. H3: the delete covers **every** local row of the
+/// instance (any fingerprint) — rows from previous certificates are inert but
+/// would otherwise accumulate.
+pub async fn reparer_ksym_depuis_entre_cle_backup(
     mongo: &dyn MongoDao,
     decryption: &SymmetricEncryptionHandler,
     backup_keys: &BackupPrivateKeys,
 ) -> Result<(), CommonError> {
     let config_collection = mongo.get_collection(NOM_COLLECTION_CONFIGURATION)?;
-    let ca_row = config_collection.find_one(doc!{"type": KEY_CA}).await?;
-    let ca_info = match ca_row {
+    let backup_row = config_collection.find_one(doc!{"type": KEY_BACKUP}).await?;
+    let backup_info = match backup_row {
         Some(inner) => inner,
         None => {
-            return Err(CommonError::Str("No CA row found, the SymmetricEncryptionHandler should have created a new key (invalid state)"))
+            return Err(CommonError::Str("No backup row found, the SymmetricEncryptionHandler should have created a new key (invalid state)"))
         }
     };
 
-    let ca_config_record: DocumentCleRechiffrage = bson::deserialize_from_document(ca_info)?;
+    let backup_config_record: DocumentCleRechiffrage = bson::deserialize_from_document(backup_info)?;
 
     // Cross-check the backup key id against the provided private keys before
     // any decryption attempt (fail closed, same convention as the V2 rows).
     let backup_key_id_fourni = backup_keys.key_id()?;
-    match ca_config_record.backup_key_id.as_deref() {
+    match backup_config_record.backup_key_id.as_deref() {
         Some(id_stampe) if id_stampe == backup_key_id_fourni => {},
         autre => {
             return Err(CommonError::String(format!(
-                "reparer_ksym_depuis_entre_cle_ca: backupKeyId divergent (entree CA {:?}, cles fournies {}) — verifiez le coffret de restauration",
+                "reparer_ksym_depuis_entre_cle_backup: backupKeyId divergent (entree backup {:?}, cles fournies {}) — verifiez le coffret de restauration",
                 autre, backup_key_id_fourni)));
         }
     }
 
-    debug!("Loading symmetric decryption key from CA entry (hybrid wrap — both backup private keys required, D-037)");
+    debug!("Loading symmetric decryption key from backup entry (hybrid wrap — both backup private keys required, D-037)");
 
     // True hybrid decryption (version 3): the X448 ECDH and the ML-KEM
     // decapsulation both feed the KDF — a missing or wrong key on either side
     // fails the AEAD tag. No classical-only fallback exists.
-    let ksym = ksym_storage::dechiffrer_entree_configuration_ca(
-        &ca_config_record,
+    let ksym = ksym_storage::dechiffrer_entree_configuration_backup(
+        &backup_config_record,
         &backup_keys.x448_priv,
         backup_keys.mlkem_priv.as_ref(),
     )?;
     decryption.set_ksym(ksym)?;
-    info!("Hybrid Ksym loaded from CA entry (backup keys)");
+    info!("Hybrid Ksym loaded from backup entry (backup keys)");
 
     // Save a new local entry wrapped for the KeyMaster's own X-Key.
     let local_entry = decryption.preparer_entree_locale()?;
 
-    // F2: delete any existing local row with the same identity first — the
-    // unique pk index (type, instance_id, fingerprint) would reject a blind
-    // insert on re-repair (the configuration collection is not truncated on
-    // restore). Delete + insert in one transaction.
+    // F2 + H3: delete stale local rows first — every local row of the instance
+    // (any fingerprint: rows from previous certificates are inert, the lookup
+    // is fingerprint-exact, but they would accumulate; the unique pk index
+    // (type, instance_id, fingerprint) would also reject a blind insert on
+    // re-repair — the configuration collection is not truncated on restore).
+    // Delete + insert in one transaction.
     let filtre_local = doc!{
         "type": KEY_LOCAL,
         "instance_id": local_entry.instance_id.as_str(),
-        "fingerprint": local_entry.fingerprint.as_deref(),
     };
     let mut session = mongo.get_session().await?;
     session.start_transaction().await?;

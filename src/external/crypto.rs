@@ -9,14 +9,35 @@ use millegrilles_common_rust::constantes::RolesCertificats;
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::chiffrage::CleSecrete;
 use millegrilles_common_rust::millegrilles_cryptographie::ksym::CleSecreteHybride;
-use millegrilles_common_rust::millegrilles_cryptographie::x509::EnveloppePrivee;
+use millegrilles_common_rust::millegrilles_cryptographie::x509::{AlgoClePQ, AlgoCleX, EnveloppePrivee};
 use millegrilles_common_rust::multibase;
 use millegrilles_common_rust::multibase::Base;
 use millegrilles_common_rust::openssl::pkey::{Id, PKey, Public};
 use millegrilles_common_rust::rand;
+use millegrilles_common_rust::tracing::{info, warn};
 use millegrilles_common_rust::v3::facades::message_outbound::MessageOutboundFacade;
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, Mutex};
+
+/// Capacites de chiffrement de l'instance — **declaration du certificat**
+/// KeyMaster, verifiee contre les cles runtime au chargement
+/// (`verifier_correspondance_cles_chiffrement`, fail-closed — gap G1).
+///
+/// Le certificat est la declaration autoritaire de ce que l'instance peut
+/// reellement faire: l'entree locale Ksym est selectionnee depuis ces
+/// capacites (`docs/ksym_cert_driven_protection.md` §3.3). L'entree backup
+/// est une **politique** (toujours la cle de backup systeme X448 +
+/// ML-KEM-1024) et ignore ces capacites.
+#[derive(Clone, Copy, Debug)]
+pub struct CapacitesChiffrement {
+    /// Algorithme classique — extension X-Key (OID 1.2.3.4.7), verifiee
+    /// egale a `private_encryption_key`.
+    pub classical: AlgoCleX,
+    /// Algorithme PQC — extension X-PQC-Key (OID 1.2.3.4.8), verifiee egale
+    /// a `private_post_quantum_encryption_key`. `None` = certificat
+    /// classique-seul (entree locale en wrap classique v2).
+    pub pqc: Option<AlgoClePQ>,
+}
 
 /// Handler for the KeyMaster symmetric key (**Ksym**) — X448+ML-KEM-1024
 /// hybrid key (D-017.6), used to encrypt/decrypt the `MaitreDesCles/cles`
@@ -26,14 +47,18 @@ use std::sync::{Arc, Mutex};
 /// flat 32-byte variant (`KeyGenerationVersion::Legacy` / `ActiveKsymKey::Legacy`)
 /// is removed (clean break, nothing to migrate). The persisted configuration
 /// format is the flat shape: **local entries** version 2 (classical X-Key wrap
-/// + PQC integrity binding), **CA entries** version 3 (true hybrid wrap —
-/// D-037, decryption requires both backup private keys). BinData throughout.
+/// + PQC integrity binding), **backup entries** version 3 (true hybrid wrap —
+/// D-037, decryption requires both backup private keys; renamed from `CA` —
+/// see `ksym_storage` module docs). BinData throughout.
 pub struct SymmetricEncryptionHandler {
     /// Enveloppe de la cle prive locale.
     /// Utiliser pour dechiffrer messages recus (e.g. cles a conserver).
     enveloppe_privee: Arc<EnveloppePrivee>,
     /// Cle symmetrique utilisee pour chiffrer/dechiffrer la table MaitreDesCles/cles.
     cle_symmetrique: Mutex<Option<CleSecreteHybride>>,
+    /// Capacites de chiffrement declarees par le certificat (verifiees au
+    /// chargement) — selection de l'entree locale (H1/H4).
+    capacites: CapacitesChiffrement,
 }
 
 impl Clone for SymmetricEncryptionHandler {
@@ -43,6 +68,7 @@ impl Clone for SymmetricEncryptionHandler {
         Self {
             enveloppe_privee: self.enveloppe_privee.clone(),
             cle_symmetrique: Mutex::new(cle_secrete),
+            capacites: self.capacites,
         }
     }
 }
@@ -58,18 +84,33 @@ impl Debug for SymmetricEncryptionHandler {
 }
 
 impl SymmetricEncryptionHandler {
-    pub fn with_certificate(enveloppe_privee: Arc<EnveloppePrivee>) -> Self {
+    pub fn with_certificate(enveloppe_privee: Arc<EnveloppePrivee>) -> Result<Self, CommonError> {
         // Ensure the certificate is for KeyMasters
         let is_keymaster = enveloppe_privee.enveloppe_pub.verifier_roles(
             vec![RolesCertificats::MaitreDesCles]).expect("Failure on verifier roles");
         if ! is_keymaster {
-            panic!("The certificate is not for KeyMasters (must be RolesCertificats::MaitreDesCles)");
+            return Err(CommonError::Str(
+                "with_certificate: the certificate is not for KeyMasters (must be RolesCertificats::MaitreDesCles)"));
         }
 
-        Self {
+        // H1/H4: derive the encryption capabilities from the certificate
+        // (fail-closed) and log them — the certificate is the authoritative
+        // declaration of what the instance can do.
+        let capacites = verifier_capacites_chiffrement(&enveloppe_privee)?;
+        info!("KeyMaster encryption capabilities: classical={} pqc={} — local Ksym entry: {}",
+            capacites.classical.nom(),
+            capacites.pqc.map(|p| p.nom()).unwrap_or("none"),
+            if capacites.pqc.is_some() {
+                "hybrid wrap v4 (pas encore implemente — wrap classique v2 en attendant, phase 2)"
+            } else {
+                "classical wrap v2 + PQC integrity binding"
+            });
+
+        Ok(Self {
             enveloppe_privee,
             cle_symmetrique: Mutex::new(None),
-        }
+            capacites,
+        })
     }
 
     pub fn fingerprint(&self) -> Result<String, CommonError> {
@@ -139,7 +180,12 @@ impl SymmetricEncryptionHandler {
                     };
                     (nonce, ciphertext)
                 },
-                None => panic!("Cle secrete non initialisee")
+                // F3 (review 2026-12-09): return Err instead of panicking — a
+                // panic killed the consumer task silently. The Ksym is loaded
+                // during startup (prepare_symmetric_key); messages arriving
+                // before that point fail loud here instead.
+                None => return Err(CommonError::Str(
+                    "encrypt: cle symmetrique (Ksym) non chargee — KeyMaster pas encore initialise (prepare_symmetric_key)")),
             }
         };
 
@@ -207,19 +253,23 @@ impl SymmetricEncryptionHandler {
     }
 
     /// Prepare the bootstrap Ksym configuration entries (DB doc §1.2):
-    /// - **CA entry** (version 3, D-037): **true hybrid wrap** for the system
-    ///   backup public key (X448 + ML-KEM-1024, fetched from CoreTopologie —
-    ///   fail closed D-021). The CA entry is the offline recovery artifact:
-    ///   decryption requires **both** backup private keys (D-022 restore path).
+    /// - **Backup entry** (version 3, D-037): **true hybrid wrap** for the
+    ///   system backup public key (X448 + ML-KEM-1024, fetched from
+    ///   CoreTopologie — fail closed D-021). The backup entry is the offline
+    ///   recovery artifact: decryption requires **both** backup private keys
+    ///   (D-022 restore path). Policy, not capability — the certificate plays
+    ///   no role in its algorithm selection.
     /// - **Local entry** (version 2): wrapped for this instance's own X-Key
     ///   (`private_encryption_key`) — runtime-decryptable at startup. Stays
     ///   classical-only until certificates carry the X-PQC extension
-    ///   (OID 1.2.3.4.8) — see `docs/keymaster_review_20261209.md` §5.2.
+    ///   (OID 1.2.3.4.8) — true hybrid local wrap (version 4) is selected
+    ///   from the verified certificate capabilities
+    ///   (`docs/ksym_cert_driven_protection.md` §3.3).
     pub async fn prepare_config_entries(
         &self,
         outbound: &MessageOutboundFacade,
     ) -> Result<(DocumentCleRechiffrage, DocumentCleRechiffrage), CommonError> {
-        // CA entry: system backup public key (X448 + ML-KEM-1024). The fetch
+        // Backup entry: system backup public key (X448 + ML-KEM-1024). The fetch
         // validates `algo_classical == "x448"` fail-closed (§11.4 gate) and
         // cross-checks `backupKeyId` locally; both public halves and the key
         // id come from the response material, never hard-coded.
@@ -235,7 +285,7 @@ impl SymmetricEncryptionHandler {
             }
         };
 
-        let ca_entry = ksym_storage::preparer_entree_configuration_ca(
+        let backup_entry = ksym_storage::preparer_entree_configuration_backup(
             &ksym,
             &backup_x_pub,
             &backup.pub_key_pq_raw,
@@ -244,7 +294,7 @@ impl SymmetricEncryptionHandler {
         )?;
         let local_entry = self.preparer_entree_locale()?;
 
-        Ok((ca_entry, local_entry))
+        Ok((backup_entry, local_entry))
     }
 
     /// Securely destroy the active Ksym key from memory.
@@ -255,4 +305,35 @@ impl SymmetricEncryptionHandler {
         }
         *guard = None;
     }
+}
+
+/// Derive the instance encryption capabilities from its certificate (H1/H4).
+///
+/// The correspondence between the certificate key extensions (X-Key OID
+/// 1.2.3.4.7, X-PQC-Key OID 1.2.3.4.8) and the runtime private keys is
+/// already verified at load time, fail-closed
+/// (`EnveloppePrivee::verifier_correspondance` →
+/// `verifier_correspondance_cles_chiffrement` — gap G1). This applies the
+/// KeyMaster-specific policy on top:
+///
+/// - X-Key extension **required** (V2-only, D-029): a KeyMaster without it
+///   cannot participate in V2 traffic at all — refuse to start.
+/// - Cert declares X-PQC but no runtime ML-KEM key: fatal — enforced at load
+///   time by the library check (nothing to repeat here).
+/// - Runtime ML-KEM key but cert declares no X-PQC: warn (unused capability —
+///   the certificate is authoritative; the local entry stays classical).
+fn verifier_capacites_chiffrement(enveloppe_privee: &EnveloppePrivee) -> Result<CapacitesChiffrement, CommonError> {
+    let x_key = enveloppe_privee.enveloppe_pub.get_x_key()?.ok_or_else(|| CommonError::Str(
+        "verifier_capacites_chiffrement: le certificat KeyMaster n'a pas d'extension X-Key (OID 1.2.3.4.7) — requise (V2-only, D-029)"))?;
+
+    let x_pqc = enveloppe_privee.enveloppe_pub.get_x_pqc_key()?;
+
+    if x_pqc.is_none() && enveloppe_privee.private_post_quantum_encryption_key.is_some() {
+        warn!("verifier_capacites_chiffrement: cle privee ML-KEM presente (MLKEMKEYFILE) mais le certificat n'a pas d'extension X-PQC-Key (OID 1.2.3.4.8) — capacite non utilisee, entree locale en wrap classique v2");
+    }
+
+    Ok(CapacitesChiffrement {
+        classical: x_key.algo,
+        pqc: x_pqc.map(|k| k.algo),
+    })
 }

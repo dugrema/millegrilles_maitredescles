@@ -61,7 +61,7 @@ impl AppContext {
         let format = Arc::new(FormatServiceImpl::new(config.clone()));
         let decryption = Arc::new(SymmetricEncryptionHandler::with_certificate(
             config.get_configuration_pki().get_enveloppe_privee()
-        ));
+        )?);
 
         let mongo = Arc::new(
             initialiser_v3(config.as_ref(), config.get_configuraiton_mongo()).await?

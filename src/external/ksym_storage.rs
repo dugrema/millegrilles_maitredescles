@@ -9,16 +9,29 @@
 //!   `chiffrer_asymmetrique_x_large`, blob `[eph_pub][nonce: 24][ct+tag]`)
 //!   plus a PQC **integrity binding** (`pqc_key.ct`/`pqc_key.ss`: ML-KEM-1024
 //!   encapsulation for Ksym's own public key, warn-on-mismatch — the
-//!   classical path is authoritative). The KeyMaster certificate carries no
-//!   PQC key extension yet (X-Key OID 1.2.3.4.7 only), so a hybrid local wrap
-//!   has no recipient ML-KEM key to bind to — next-next release, gated on the
-//!   X-PQC extension (OID 1.2.3.4.8).
-//! - **CA entries** (version 3, D-037): **true hybrid wrap** for the system
-//!   backup key — ephemeral X448 ECDH + ML-KEM-1024 encapsulation,
+//!   classical path is authoritative). The algorithms are selected from the
+//!   KeyMaster certificate (X-Key OID 1.2.3.4.7, X-PQC-Key OID 1.2.3.4.8 —
+//!   verified against the runtime keys at load, fail-closed); a **true hybrid
+//!   local wrap** (version 4) lands with the X-PQC certificate issuance —
+//!   `docs/ksym_cert_driven_protection.md` §3.3.
+//! - **Backup entries** (version 3, D-037): **true hybrid wrap** for the
+//!   system backup key — ephemeral X448 ECDH + ML-KEM-1024 encapsulation,
 //!   `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)` (§11.3
 //!   `kdf_backup`). Decryption **requires both** backup private keys
 //!   (fail-closed by construction — no classical-only fallback exists);
-//!   this is the offline recovery artifact (D-022).
+//!   this is the offline recovery artifact (D-022). The entry is **policy,
+//!   not capability**: always the system backup key (X448 + ML-KEM-1024 from
+//!   CoreTopologie), never cert-driven.
+//!
+//! **Rename `CA` → `backup`** (2026-12-10): the second entry type was
+//! historically named `CA` ("Ksym encrypted for the root CA's Ed25519 key",
+//! the removed «Coup D'Oeil» mediation). Since D-035/D-037 it is wrapped for
+//! the **system backup key** and has nothing to do with the root CA
+//! certificate — and "CA" collides with the KeyMaster's *registry role*
+//! (`MaitreDesClesCAServiceImpl`, `MaitreDesCles/CA/cles`). The `type`/
+//! `instance_id` values are renamed to `"backup"` by a startup migration
+//! (`flow/migration.rs`); the wrap material is untouched (regenerating would
+//! orphan the live Ksym).
 //!
 //! The legacy `cle` field (Ed25519 wrap — dual-use banned) and the nested
 //! `cle_hybride` structure are gone; nothing is migrated (clean break, dev1
@@ -26,7 +39,8 @@
 //!
 //! See [`rust_ksym_hybrid`](../../../docs/rust_ksym_hybrid.md) for the full
 //! design, `docs/keymaster_db_data_structures.md` §1.2 for the document
-//! shape, and `docs/keymaster_review_20261209.md` §5 for the D-037 revision.
+//! shape, `docs/keymaster_review_20261209.md` §5 for the D-037 revision, and
+//! `docs/ksym_cert_driven_protection.md` for the certificate-driven design.
 
 use millegrilles_common_rust::error::Error as CommonError;
 use millegrilles_common_rust::millegrilles_cryptographie::cle_entree::{
@@ -40,7 +54,7 @@ use millegrilles_common_rust::millegrilles_cryptographie::ksym::{
 use millegrilles_common_rust::openssl::pkey::{Id, PKey, PKeyRef, Private, Public};
 use millegrilles_common_rust::tracing::{error, info, warn};
 
-use crate::external::mongo::KEY_CA;
+use crate::external::mongo::KEY_BACKUP;
 use crate::models::{DocumentCleRechiffrage, PqcKsymWrap};
 
 /// ML-KEM parameter used for Ksym (always 1024 for 256-bit PQC security).
@@ -50,10 +64,11 @@ const MLKEM_PARAM: MlkemParam = MlkemParam::Mlkem1024;
 /// (DB doc §1.2/§1.4): wrap classique X-Key + liaison d'intégrité PQC.
 pub const VERSION_FORMAT_PLAT: i32 = 2;
 
-/// Marqueur de format des entrées **CA** — wrap hybride véritable D-037:
+/// Marqueur de format des entrées **backup** — wrap hybride véritable D-037:
 /// `data_key = BLAKE2s-256(shared_x448 || shared_mlkem)`, déchiffrement avec
-/// les **deux** clefs privées de backup requis.
-pub const VERSION_FORMAT_CA_HYBRIDE: i32 = 3;
+/// les **deux** clefs privées de backup requis. (Anciennement nommé `CA` —
+/// voir le rename `CA` → `backup` dans la doc du module.)
+pub const VERSION_FORMAT_BACKUP_HYBRIDE: i32 = 3;
 
 // ─── Algorithm stamping ────────────────────────────────────────────────────────
 
@@ -73,7 +88,7 @@ fn algo_cle_x(id: Id) -> Result<&'static str, CommonError> {
 /// wrapped for the KeyMaster's own X key (`private_encryption_key`) —
 /// decryptable at startup.
 ///
-/// CA entries use [`preparer_entree_configuration_ca`] instead (version 3,
+/// Backup entries use [`preparer_entree_configuration_backup`] instead (version 3,
 /// true hybrid wrap, D-037).
 ///
 /// The `enc_algo` value is stamped from the key material (never hard-coded);
@@ -111,9 +126,9 @@ pub fn preparer_entree_configuration(
     })
 }
 
-/// Prepare a **CA** Ksym configuration entry (version 3, D-037): true hybrid
-/// wrap for the system backup key — `data_key = BLAKE2s-256(shared_x448 ||
-/// shared_mlkem)` (§11.3), decryption requires **both** backup private keys
+/// Prepare a **backup** Ksym configuration entry (version 3, D-037): true
+/// hybrid wrap for the system backup key — `data_key = BLAKE2s-256(shared_x448
+/// || shared_mlkem)` (§11.3), decryption requires **both** backup private keys
 /// (fail-closed by construction). This is the offline recovery artifact
 /// (D-022 restore path).
 ///
@@ -126,7 +141,7 @@ pub fn preparer_entree_configuration(
 /// Algorithms are stamped from the key material / parsed parameter, never
 /// hard-coded. There is no `pqc_key.ss` field: the shared secret is
 /// re-derived at decapsulation and bound into the KDF (D-037).
-pub fn preparer_entree_configuration_ca(
+pub fn preparer_entree_configuration_backup(
     ksym: &CleSecreteHybride,
     backup_x_pub: &PKey<Public>,
     backup_pq_pub_raw: &[u8],
@@ -139,13 +154,13 @@ pub fn preparer_entree_configuration_ca(
     // backup public keys; the AEAD key is derived from BOTH shared secrets.
     let enc_algo = algo_cle_x(backup_x_pub.id())?.to_string();
     let chiffre = chiffrer_payload_backup(&serialized, backup_x_pub, backup_pq_pub_raw, pqc_algo)
-        .map_err(|e| CommonError::String(format!("ksym_storage: echec du wrap hybride CA : {:?}", e)))?;
+        .map_err(|e| CommonError::String(format!("ksym_storage: echec du wrap hybride backup : {:?}", e)))?;
 
     Ok(DocumentCleRechiffrage {
-        type_: KEY_CA.to_string(),
-        instance_id: KEY_CA.to_string(),
+        type_: KEY_BACKUP.to_string(),
+        instance_id: KEY_BACKUP.to_string(),
         fingerprint: None,
-        version: VERSION_FORMAT_CA_HYBRIDE,
+        version: VERSION_FORMAT_BACKUP_HYBRIDE,
         // [eph_pub_x448][nonce: 12][ct+tag]
         enc_key: chiffre.blob,
         enc_algo,
@@ -162,7 +177,7 @@ pub fn preparer_entree_configuration_ca(
 /// X private key (the instance's own X-Key) and verify the PQC integrity
 /// binding (warn-only — the classical path is authoritative).
 ///
-/// CA entries use [`dechiffrer_entree_configuration_ca`] instead (version 3,
+/// Backup entries use [`dechiffrer_entree_configuration_backup`] instead (version 3,
 /// true hybrid wrap requiring both backup private keys, D-037).
 pub fn dechiffrer_entree_configuration(
     doc: &DocumentCleRechiffrage,
@@ -206,22 +221,22 @@ pub fn dechiffrer_entree_configuration(
     Ok(ksym)
 }
 
-/// Decrypt a **CA** Ksym configuration entry (version 3, D-037) with the
+/// Decrypt a **backup** Ksym configuration entry (version 3, D-037) with the
 /// system backup secret keys — **both** private halves are required: the X448
 /// ECDH and the ML-KEM decapsulation both feed the KDF
 /// (`BLAKE2s-256(shared_x448 || shared_mlkem)`), so a missing or wrong key on
 /// either side fails the AEAD tag. There is no classical-only fallback.
 ///
 /// This is the restore path (D-022, offline recovery).
-pub fn dechiffrer_entree_configuration_ca(
+pub fn dechiffrer_entree_configuration_backup(
     doc: &DocumentCleRechiffrage,
     backup_x_priv: &PKey<Private>,
     backup_pq_priv: &PKeyRef<Private>,
 ) -> Result<CleSecreteHybride, CommonError> {
-    if doc.version != VERSION_FORMAT_CA_HYBRIDE {
+    if doc.version != VERSION_FORMAT_BACKUP_HYBRIDE {
         return Err(CommonError::String(format!(
-            "ksym_storage: format d'entree CA inattendu (version {} — attendu {}; les entrees CA v2 (wrap classique seul) ne sont plus supportees, D-037)",
-            doc.version, VERSION_FORMAT_CA_HYBRIDE)));
+            "ksym_storage: format d'entree backup inattendu (version {} — attendu {}; les entrees backup v2 (wrap classique seul) ne sont plus supportees, D-037)",
+            doc.version, VERSION_FORMAT_BACKUP_HYBRIDE)));
     }
 
     // Sanity check: the persisted algorithm must match the backup key.
@@ -236,7 +251,7 @@ pub fn dechiffrer_entree_configuration_ca(
     // `ss` would be meaningless (and signals a foreign/malformed document).
     if doc.pqc_key.ss.is_some() {
         return Err(CommonError::Str(
-            "ksym_storage: entree CA version 3 malformee — pqc_key.ss devrait etre absent (D-037)"));
+            "ksym_storage: entree backup version 3 malformee — pqc_key.ss devrait etre absent (D-037)"));
     }
 
     // Validate the PQC algorithm against the stored name before decapsulation.
@@ -250,7 +265,7 @@ pub fn dechiffrer_entree_configuration_ca(
         backup_x_priv,
         backup_pq_priv,
     ).map_err(|e| CommonError::String(format!(
-        "ksym_storage: echec du dechiffrement hybride CA (les deux cles privees de backup sont requises) : {:?}", e)))?;
+        "ksym_storage: echec du dechiffrement hybride backup (les deux cles privees de backup sont requises) : {:?}", e)))?;
 
     let ksym = CleSecreteHybride::deserialiser(&serialized).map_err(|e| {
         error!("Ksym: erreur de deserialisation apres dechiffrement reussi: {:?}", e);
@@ -263,7 +278,7 @@ pub fn dechiffrer_entree_configuration_ca(
 /// Verify the PQC integrity binding (local entries, version 2): the
 /// decapsulated shared secret (ML-KEM private key extracted from the decrypted
 /// Ksym) must match the stored one. Warn-only — the classical path is
-/// authoritative for local entries (D-035; CA entries no longer have this
+/// authoritative for local entries (D-035; backup entries no longer have this
 /// path — D-037 enforces the hybrid construction structurally).
 fn verifier_chemin_pqc(ct: &[u8], expected_ss: &[u8], ksym: &CleSecreteHybride) {
     let decapsulated_ss = match decapsuler_ksym(ct, &ksym.mlkem_private_key_pem) {
@@ -371,7 +386,7 @@ mod tests {
         assert!(dechiffrer_entree_configuration(&doc, &pair).is_err());
     }
 
-    // ── Entrée CA version 3 (D-037 — wrap hybride véritable) ────────────────
+    // ── Entrée backup version 3 (D-037 — wrap hybride véritable) ────────────────
 
     /// Clefs de backup système (X448 + ML-KEM-1024), comme dans CoreTopologie.
     fn cles_backup() -> (PKey<Private>, PKey<Public>, PKey<Private>, Vec<u8>) {
@@ -382,20 +397,20 @@ mod tests {
         (backup_x_prive, backup_x_pub, backup_pq_priv, pub_raw)
     }
 
-    /// Round-trip complet de l'entrée CA version 3: les deux cles privées de
+    /// Round-trip complet de l'entrée backup version 3: les deux cles privées de
     /// backup déchiffrent; champs estampillés depuis le matériel.
     #[test]
-    fn entree_ca_v3_round_trip() {
+    fn entree_backup_v3_round_trip() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
         let (backup_x_prive, backup_x_pub, backup_pq_priv, backup_pq_pub) = cles_backup();
 
-        let doc = preparer_entree_configuration_ca(
+        let doc = preparer_entree_configuration_backup(
             &ksym, &backup_x_pub, &backup_pq_pub, "mlkem-1024", "AbCdEfGhIjKlMnOpQrStUv",
-        ).expect("preparer CA");
+        ).expect("preparer backup");
 
-        assert_eq!(doc.version, VERSION_FORMAT_CA_HYBRIDE);
-        assert_eq!(doc.type_, "CA");
-        assert_eq!(doc.instance_id, "CA");
+        assert_eq!(doc.version, VERSION_FORMAT_BACKUP_HYBRIDE);
+        assert_eq!(doc.type_, "backup");
+        assert_eq!(doc.instance_id, "backup");
         assert_eq!(doc.fingerprint, None);
         assert_eq!(doc.enc_algo, "x448"); // estampillé depuis la cle
         assert_eq!(doc.pqc_algo, "mlkem-1024");
@@ -404,9 +419,9 @@ mod tests {
         // [eph_pub_x448: 56][nonce: 12][ct+tag: var]
         assert!(doc.enc_key.len() > 56 + 12 + 16);
 
-        let restored = dechiffrer_entree_configuration_ca(
+        let restored = dechiffrer_entree_configuration_backup(
             &doc, &backup_x_prive, backup_pq_priv.as_ref(),
-        ).expect("dechiffrer CA");
+        ).expect("dechiffrer backup");
         assert_eq!(restored.x448_private_key, ksym.x448_private_key);
         assert_eq!(restored.mlkem_private_key_pem, ksym.mlkem_private_key_pem);
         assert_eq!(restored.x448_public_key, ksym.x448_public_key);
@@ -416,45 +431,45 @@ mod tests {
     /// D-037 core property: la cle X448 seule ne suffit pas — mauvaise cle
     /// ML-KEM → échec AEAD (aucun chemin classique seul).
     #[test]
-    fn entree_ca_v3_mauvaise_cle_mlkem_echoue() {
+    fn entree_backup_v3_mauvaise_cle_mlkem_echoue() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
         let (backup_x_prive, backup_x_pub, _backup_pq_priv, backup_pq_pub) = cles_backup();
         let (autre_pq_priv, _der, _raw) = generer_mlkem(MlkemParam::Mlkem1024).expect("generer mlkem");
 
-        let doc = preparer_entree_configuration_ca(
+        let doc = preparer_entree_configuration_backup(
             &ksym, &backup_x_pub, &backup_pq_pub, "mlkem-1024", "id1",
-        ).expect("preparer CA");
+        ).expect("preparer backup");
 
-        assert!(dechiffrer_entree_configuration_ca(&doc, &backup_x_prive, autre_pq_priv.as_ref()).is_err());
+        assert!(dechiffrer_entree_configuration_backup(&doc, &backup_x_prive, autre_pq_priv.as_ref()).is_err());
     }
 
     /// Mauvaise cle X448 → échec aussi (avec la bonne cle ML-KEM).
     #[test]
-    fn entree_ca_v3_mauvaise_cle_x448_echoue() {
+    fn entree_backup_v3_mauvaise_cle_x448_echoue() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
         let (_backup_x_prive, backup_x_pub, backup_pq_priv, backup_pq_pub) = cles_backup();
         let autre_x_prive = PKey::generate_x448().expect("generate_x448");
 
-        let doc = preparer_entree_configuration_ca(
+        let doc = preparer_entree_configuration_backup(
             &ksym, &backup_x_pub, &backup_pq_pub, "mlkem-1024", "id1",
-        ).expect("preparer CA");
+        ).expect("preparer backup");
 
-        assert!(dechiffrer_entree_configuration_ca(&doc, &autre_x_prive, backup_pq_priv.as_ref()).is_err());
+        assert!(dechiffrer_entree_configuration_backup(&doc, &autre_x_prive, backup_pq_priv.as_ref()).is_err());
     }
 
-    /// Entrée CA v2 (wrap classique seul, pré-D-037) → refus explicite.
+    /// Entrée backup v2 (wrap classique seul, pré-D-037) → refus explicite.
     #[test]
-    fn entree_ca_v2_refusee() {
+    fn entree_backup_v2_refusee() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
         let (backup_x_prive, backup_x_pub, backup_pq_priv, _backup_pq_pub) = cles_backup();
 
-        let mut doc = preparer_entree_configuration(&ksym, "CA", "CA", None, &backup_x_pub)
+        let mut doc = preparer_entree_configuration(&ksym, "backup", "backup", None, &backup_x_pub)
             .expect("preparer v2");
         doc.version = 2; // wrap classique seul (ancien format)
 
-        match dechiffrer_entree_configuration_ca(&doc, &backup_x_prive, backup_pq_priv.as_ref()) {
+        match dechiffrer_entree_configuration_backup(&doc, &backup_x_prive, backup_pq_priv.as_ref()) {
             Err(e) => assert!(e.to_string().contains("version 2"), "erreur inattendue: {}", e),
-            Ok(_) => panic!("entree CA v2 devrait etre refusee (D-037)"),
+            Ok(_) => panic!("entree backup v2 devrait etre refusee (D-037)"),
         }
     }
 
@@ -470,13 +485,13 @@ mod tests {
         assert!(dechiffrer_entree_configuration(&doc, &pair).is_err());
     }
 
-    /// Wrap hybride CA vers une cle non-X448 → refus (§11.4).
+    /// Wrap hybride backup vers une cle non-X448 → refus (§11.4).
     #[test]
-    fn entree_ca_v3_rejet_non_x448() {
+    fn entree_backup_v3_rejet_non_x448() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
         let pair_x25519 = PKey::generate_x25519().expect("generate_x25519");
 
-        assert!(preparer_entree_configuration_ca(
+        assert!(preparer_entree_configuration_backup(
             &ksym, &cle_publique(&pair_x25519), &[0u8; 1568], "mlkem-1024", "id1",
         ).is_err());
     }

@@ -613,7 +613,7 @@ pub struct DocumentCleRechiffrage {
     pub enc_key: Vec<u8>,
     /// Identifiant de l'algorithme classique — estampillé depuis la cle du
     /// destinataire (`"x25519"` entrée locale X-Key, `"x448"` cle de backup
-    /// système pour l'entrée CA). Swappable (DB doc §1.2).
+    /// système pour l'entrée backup). Swappable (DB doc §1.2).
     pub enc_algo: String,
     /// Matériel PQC — encapsulation ML-KEM. v2 (locale): `ct` + `ss`
     /// (liaison d'intégrité). v3 (CA, D-037): `ct` seulement.
@@ -635,7 +635,7 @@ pub struct DocumentCleRechiffrage {
 /// déchiffrement contre le résultat de décapsulation (la cle privée ML-KEM
 /// voyage à l'intérieur du blob Ksym chiffré par le chemin classique).
 ///
-/// v3 (entrée CA, D-037): `ct` seul — le secret partagé est re-dérivé à la
+/// v3 (entrée backup, D-037): `ct` seul — le secret partagé est re-dérivé à la
 /// décapsulation avec la cle privée ML-KEM de backup et lié au KDF hybride;
 /// aucune vérification séparée n'est nécessaire (l'AEAD échoue si le KDF
 /// diffère).
@@ -647,7 +647,7 @@ pub struct PqcKsymWrap {
     /// Secret partagé d'encapsulation ML-KEM — BinData (32 octets).
     ///
     /// Présent uniquement en version 2 (liaison d'intégrité, entrée locale).
-    /// Absent en version 3 (entrée CA, D-037): re-dérivé à la décapsulation.
+    /// Absent en version 3 (entrée backup, D-037): re-dérivé à la décapsulation.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "bin_data")]
     pub ss: Option<Vec<u8>>,
 }
@@ -949,14 +949,14 @@ mod tests_bin_data {
         assert_eq!(round_tripe.backup_key_id, None);
     }
 
-    /// DocumentCleRechiffrage version 3 (entrée CA, D-037): `pqc_key.ss`
+    /// DocumentCleRechiffrage version 3 (entrée backup, D-037): `pqc_key.ss`
     /// absent, `backup_key_id` présent, round-trip BSON complet (fingerprint
     /// None -> Bson::Null, sémantique index unique existante).
     #[test]
-    fn document_cle_rechiffrage_v3_ca_round_trip() {
+    fn document_cle_rechiffrage_v3_backup_round_trip() {
         let doc_row = DocumentCleRechiffrage {
-            type_: "CA".to_string(),
-            instance_id: "CA".to_string(),
+            type_: "backup".to_string(),
+            instance_id: "backup".to_string(),
             fingerprint: None,
             version: 3,
             // [eph_pub_x448: 56][nonce: 12][ct+tag: var]
@@ -989,7 +989,7 @@ mod tests_bin_data {
         assert!(matches!(doc.get("fingerprint"), Some(bson::Bson::Null)));
 
         let round_tripe: DocumentCleRechiffrage = bson::deserialize_from_document(doc).expect("deserialize");
-        assert_eq!(round_tripe.type_, "CA");
+        assert_eq!(round_tripe.type_, "backup");
         assert_eq!(round_tripe.version, 3);
         assert_eq!(round_tripe.enc_key, doc_row.enc_key);
         assert_eq!(round_tripe.enc_algo, "x448");
