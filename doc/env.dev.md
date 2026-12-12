@@ -17,6 +17,8 @@ Il est aussi possible de les exposer avec la commande :
 BACKUP_PATH=/home/mathieu/tas/dev/millegrilles/dev1/var/backup/domains
 CAFILE=/home/mathieu/tas/dev/millegrilles/dev1/etc/millegrille.pem
 KEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.pem
+XKEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
+PQCKEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.pqckey.pem
 MG_MAITREDESCLES_MODE=CA_partition
 MG_MAITREDESCLES_V2_ONLY=1
 MG_MONGO_HOST=localhost
@@ -24,7 +26,6 @@ MG_MQ_HOST=localhost
 MG_REDIS_PASSWORD_FILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/redis.txt
 MG_REDIS_URL=rediss://client_rust@localhost:6379#insecure
 RUST_LOG=error,millegrilles_common_rust::v3\=warn,millegrilles_maitredescles\=debug,millegrilles_common_rust::v3::impls::backup_filehandling\=debug
-XKEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
 DEV=1
 </pre>
 
