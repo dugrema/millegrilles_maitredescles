@@ -221,7 +221,7 @@ async fn start_threads(
         // key (legacy path) and/or the system backup private keys (D-022
         // re-derivation path).
         if master_key.is_none() && backup_keys.is_none() {
-            panic!("No restoration material provided: pass --capath (CA master key) and/or --backup-x448-path/--backup-mlkem-path (system backup keys)")
+            panic!("No restoration material provided: pass --capath (CA master key) and/or --backup-x448-path/--backup-pqckey-path (system backup keys)")
         }
         info!("Not starting consumer threads - restoring from backup");
         let shutdown_token_clone = shutdown_token.clone();

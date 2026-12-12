@@ -640,12 +640,12 @@ async fn process_newkeys_v2(
     let enveloppe = config.get_configuration_pki().get_enveloppe_privee();
 
     // Decrypt with the canonical primitives (D-001). Hybrid entries require
-    // the ML-KEM private key (MLKEMKEYFILE); classical entries use the
+    // the ML-KEM private key (PQCKEYFILE); classical entries use the
     // KeyMaster's X25519/X448 key only.
     let cle_secrete = if entry.est_hybride() {
         let pq = enveloppe.private_post_quantum_encryption_key.as_ref()
             .ok_or_else(|| CommonError::Str(
-                "V2 entry is hybrid but no ML-KEM private key is configured (MLKEMKEYFILE)"))?;
+                "V2 entry is hybrid but no ML-KEM private key is configured (PQCKEYFILE)"))?;
         cle_entree::dechiffrer_cle_secrete_v2_hybride(
             &entry,
             &enveloppe.private_encryption_key.key,
@@ -1047,7 +1047,7 @@ async fn refill_symmetric_from_backup_cles(
         let cle_secrete = cle_entree::dechiffrer_cle_secrete_backup(
             &entree,
             &backup_keys.x448_priv,
-            backup_keys.mlkem_priv.as_ref(),
+            backup_keys.pqckey_priv.as_ref(),
         ).map_err(|e| CommonError::String(format!(
             "refill_v2: backup decryption failed for keyId {}: {:?}", row.key_id, e)))?;
 

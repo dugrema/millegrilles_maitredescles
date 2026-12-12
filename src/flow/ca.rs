@@ -421,7 +421,7 @@ async fn process_newkeys_v2<M>(
     }
 
     // Decrypt the client ct with the canonical primitives (D-001). Hybrid
-    // entries require the ML-KEM private key (MLKEMKEYFILE); classical
+    // entries require the ML-KEM private key (PQCKEYFILE); classical
     // entries use the KeyMaster's X25519/X448 key only.
     let entry = command.construire_entree();
     let cle_secrete = dechiffrer_entree_v2(&entry, enveloppe_privee, &sender_ed_verifying)?;
@@ -458,7 +458,7 @@ async fn process_newkeys_v2<M>(
 
 /// Decrypt a V2 key entry with the KeyMaster's private key, verifying the
 /// keyId signature (canonical primitives, D-001). Hybrid entries require the
-/// ML-KEM private key (`MLKEMKEYFILE`); classical entries use the KeyMaster's
+/// ML-KEM private key (`PQCKEYFILE`); classical entries use the KeyMaster's
 /// X25519/X448 key only.
 fn dechiffrer_entree_v2(
     entry: &CleEntreeV2,
@@ -468,7 +468,7 @@ fn dechiffrer_entree_v2(
     if entry.est_hybride() {
         let pq = enveloppe_privee.private_post_quantum_encryption_key.as_ref()
             .ok_or_else(|| CommonError::Str(
-                "V2 entry is hybrid but no ML-KEM private key is configured (MLKEMKEYFILE)"))?;
+                "V2 entry is hybrid but no ML-KEM private key is configured (PQCKEYFILE)"))?;
         cle_entree::dechiffrer_cle_secrete_v2_hybride(
             entry,
             &enveloppe_privee.private_encryption_key.key,

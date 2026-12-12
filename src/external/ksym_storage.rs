@@ -109,7 +109,7 @@ pub fn preparer_entree_configuration(
         .map_err(|e| CommonError::String(format!("ksym_storage: echec du wrap classique : {:?}", e)))?;
 
     // PQC path: ML-KEM-1024 encapsulation for Ksym's own ML-KEM public key.
-    let payload = encapsuler_ksym(&ksym.mlkem_public_key_raw)
+    let payload = encapsuler_ksym(&ksym.pqckey_public_key_raw)
         .map_err(|e| CommonError::String(format!("ksym_storage: echec de l'encapsulation ML-KEM : {:?}", e)))?;
 
     Ok(DocumentCleRechiffrage {
@@ -119,7 +119,7 @@ pub fn preparer_entree_configuration(
         version: VERSION_FORMAT_PLAT,
         enc_key,
         enc_algo,
-        pqc_key: PqcKsymWrap { ct: payload.mlkem_ct, ss: Some(payload.mlkem_shared_secret) },
+        pqc_key: PqcKsymWrap { ct: payload.pqckey_ct, ss: Some(payload.pqckey_shared_secret) },
         pqc_algo: MLKEM_PARAM.algo().to_string(),
         backup_key_id: None, // entrée locale — pas de cle de backup
     })
@@ -280,7 +280,7 @@ pub fn dechiffrer_entree_configuration_backup(
 /// authoritative for local entries (D-035; backup entries no longer have this
 /// path — D-037 enforces the hybrid construction structurally).
 fn verifier_chemin_pqc(ct: &[u8], expected_ss: &[u8], ksym: &CleSecreteHybride) {
-    let decapsulated_ss = match decapsuler_ksym(ct, &ksym.mlkem_private_key_pem) {
+    let decapsulated_ss = match decapsuler_ksym(ct, &ksym.pqckey_private_key_pem) {
         Ok(ss) => ss,
         Err(e) => {
             error!("Ksym: verification PQC echouee — decapsulation impossible: {:?}", e);
@@ -308,7 +308,7 @@ pub fn detruire_ksym_hybride(ksym: &mut CleSecreteHybride) {
     // Zero out derived key
     ksym.chacha_key.iter_mut().for_each(|b| *b = 0);
     // Clear ML-KEM PEM
-    ksym.mlkem_private_key_pem.clear();
+    ksym.pqckey_private_key_pem.clear();
     // Note: public keys don't need zeroing (non-sensitive)
 }
 
@@ -340,7 +340,7 @@ mod tests {
 
         let restored = dechiffrer_entree_configuration(&doc, &pair).expect("dechiffrer");
         assert_eq!(restored.x448_private_key, ksym.x448_private_key);
-        assert_eq!(restored.mlkem_private_key_pem, ksym.mlkem_private_key_pem);
+        assert_eq!(restored.pqckey_private_key_pem, ksym.pqckey_private_key_pem);
         assert_eq!(restored.x448_public_key, ksym.x448_public_key);
         assert_eq!(restored.chacha_key, ksym.chacha_key);
     }
@@ -349,10 +349,10 @@ mod tests {
     #[test]
     fn entree_configuration_mauvaise_cle_echoue() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
-        let pair_x25519 = PKey::generate_x25519().expect("generate_x25519");
+        let pair_xkey = PKey::generate_x25519().expect("generate_x25519");
         let pair_x448 = PKey::generate_x448().expect("generate_x448");
 
-        let doc = preparer_entree_configuration(&ksym, "local", "i", None, &cle_publique(&pair_x25519))
+        let doc = preparer_entree_configuration(&ksym, "local", "i", None, &cle_publique(&pair_xkey))
             .expect("preparer");
         // enc_algo "x25519" vs cle X448 → refus explicite avant déchiffrement.
         assert!(dechiffrer_entree_configuration(&doc, &pair_x448).is_err());
@@ -422,7 +422,7 @@ mod tests {
             &doc, &backup_x_prive, backup_pq_priv.as_ref(),
         ).expect("dechiffrer backup");
         assert_eq!(restored.x448_private_key, ksym.x448_private_key);
-        assert_eq!(restored.mlkem_private_key_pem, ksym.mlkem_private_key_pem);
+        assert_eq!(restored.pqckey_private_key_pem, ksym.pqckey_private_key_pem);
         assert_eq!(restored.x448_public_key, ksym.x448_public_key);
         assert_eq!(restored.chacha_key, ksym.chacha_key);
     }
@@ -488,10 +488,10 @@ mod tests {
     #[test]
     fn entree_backup_v3_rejet_non_x448() {
         let ksym = CleSecreteHybride::generer().expect("generer ksym");
-        let pair_x25519 = PKey::generate_x25519().expect("generate_x25519");
+        let pair_xkey = PKey::generate_x25519().expect("generate_x25519");
 
         assert!(preparer_entree_configuration_backup(
-            &ksym, &cle_publique(&pair_x25519), &[0u8; 1568], "mlkem-1024", "id1",
+            &ksym, &cle_publique(&pair_xkey), &[0u8; 1568], "mlkem-1024", "id1",
         ).is_err());
     }
 }

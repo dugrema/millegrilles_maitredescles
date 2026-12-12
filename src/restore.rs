@@ -12,7 +12,7 @@ use std::sync::Arc;
 ///
 /// At least one decryption material must be provided: the CA master key
 /// (`--capath`, legacy path) and/or the system backup private keys
-/// (`--backup-x448-path` + `--backup-mlkem-path`, V2 re-derivation path).
+/// (`--backup-x448-path` + `--backup-pqckey-path`, V2 re-derivation path).
 pub async fn restore_from_backup(
     ca_service: Arc<MaitreDesClesCAServiceImpl>,
     symmetric_service: Arc<MaitreDesClesSymmetricServiceImpl>,

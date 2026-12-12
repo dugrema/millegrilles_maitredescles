@@ -27,7 +27,7 @@ services:
       - MG_MQ_SSL=on
       - MG_MQ_AUTH_CERT=on
       - KEYFILE=/run/secrets/key_cert.pem
-      - X25519KEYFILE=/run/secrets/xkey.pem
+      - XKEYFILE=/run/secrets/xkey.pem
       - CAFILE=/run/secrets/millegrille.pem
       - MG_REDIS_URL=rediss://client_rust@redis:6379#insecure
       - MG_REDIS_PASSWORD_FILE=/run/secrets/redis.txt

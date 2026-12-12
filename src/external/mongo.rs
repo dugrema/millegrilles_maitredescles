@@ -745,7 +745,7 @@ pub async fn reparer_ksym_depuis_entre_cle_backup(
     let ksym = ksym_storage::dechiffrer_entree_configuration_backup(
         &backup_config_record,
         &backup_keys.x448_priv,
-        backup_keys.mlkem_priv.as_ref(),
+        backup_keys.pqckey_priv.as_ref(),
     )?;
     decryption.set_ksym(ksym)?;
     info!("Hybrid Ksym loaded from backup entry (backup keys)");

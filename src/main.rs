@@ -136,7 +136,7 @@ struct Cli {
 
     /// Path to the system backup ML-KEM private key PEM (V2 restoration path, D-022)
     #[arg(long)]
-    backup_mlkem_path: Option<String>,
+    backup_pqckey_path: Option<String>,
 
     /// Erases data tables and restores all records.
     #[arg(long)]
@@ -174,8 +174,8 @@ fn parse_ca_password (cli: &Cli) -> Option<PKey<Private>> {
         Some(private_key)
     } else {
         // The CA master key is optional when backup keys are provided (D-022)
-        if cli.backup_x448_path.is_none() && cli.backup_mlkem_path.is_none() {
-            eprintln!("Restoring keymaster requires the CA key (param --capath) or the system backup keys (--backup-x448-path and --backup-mlkem-path)");
+        if cli.backup_x448_path.is_none() && cli.backup_pqckey_path.is_none() {
+            eprintln!("Restoring keymaster requires the CA key (param --capath) or the system backup keys (--backup-x448-path and --backup-pqckey-path)");
             std::process::exit(1);
         }
         None
@@ -189,9 +189,9 @@ fn parse_backup_keys(cli: &Cli) -> Option<BackupPrivateKeys> {
         return None
     }
 
-    match (cli.backup_x448_path.as_ref(), cli.backup_mlkem_path.as_ref()) {
-        (Some(x448_path), Some(mlkem_path)) => {
-            debug!("Backup key paths provided: {} / {}", x448_path, mlkem_path);
+    match (cli.backup_x448_path.as_ref(), cli.backup_pqckey_path.as_ref()) {
+        (Some(x448_path), Some(pqckey_path)) => {
+            debug!("Backup key paths provided: {} / {}", x448_path, pqckey_path);
 
             let x448_password = match rpassword::prompt_password("Enter backup X448 private key password: ") {
                 Ok(p) => p,
@@ -200,7 +200,7 @@ fn parse_backup_keys(cli: &Cli) -> Option<BackupPrivateKeys> {
                     std::process::exit(1);
                 }
             };
-            let mlkem_password = match rpassword::prompt_password("Enter backup ML-KEM private key password: ") {
+            let pqckey_password = match rpassword::prompt_password("Enter backup ML-KEM private key password: ") {
                 Ok(p) => p,
                 Err(e) => {
                     eprintln!("Failed to read password: {}", e);
@@ -210,9 +210,9 @@ fn parse_backup_keys(cli: &Cli) -> Option<BackupPrivateKeys> {
 
             match BackupPrivateKeys::from_pem_files(
                 Path::new(x448_path),
-                Path::new(mlkem_path),
+                Path::new(pqckey_path),
                 &x448_password,
-                &mlkem_password,
+                &pqckey_password,
             ) {
                 Ok(keys) => {
                     match keys.key_id() {
@@ -232,7 +232,7 @@ fn parse_backup_keys(cli: &Cli) -> Option<BackupPrivateKeys> {
         },
         (None, None) => None,
         _ => {
-            eprintln!("Both --backup-x448-path and --backup-mlkem-path must be provided for backup-key restoration");
+            eprintln!("Both --backup-x448-path and --backup-pqckey-path must be provided for backup-key restoration");
             std::process::exit(1);
         }
     }

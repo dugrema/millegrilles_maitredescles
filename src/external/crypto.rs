@@ -328,7 +328,7 @@ fn verifier_capacites_chiffrement(enveloppe_privee: &EnveloppePrivee) -> Result<
     let x_pqc = enveloppe_privee.enveloppe_pub.get_x_pqc_key()?;
 
     if x_pqc.is_none() && enveloppe_privee.private_post_quantum_encryption_key.is_some() {
-        warn!("verifier_capacites_chiffrement: cle privee ML-KEM presente (MLKEMKEYFILE) mais le certificat n'a pas d'extension X-PQC-Key (OID 1.2.3.4.8) — capacite non utilisee, entree locale en wrap classique v2");
+        warn!("verifier_capacites_chiffrement: cle privee ML-KEM presente (PQCKEYFILE) mais le certificat n'a pas d'extension X-PQC-Key (OID 1.2.3.4.8) — capacite non utilisee, entree locale en wrap classique v2");
     }
 
     Ok(CapacitesChiffrement {

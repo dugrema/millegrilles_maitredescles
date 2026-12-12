@@ -24,7 +24,7 @@ MG_MQ_HOST=localhost
 MG_REDIS_PASSWORD_FILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/redis.txt
 MG_REDIS_URL=rediss://client_rust@localhost:6379#insecure
 RUST_LOG=error,millegrilles_common_rust::v3\=warn,millegrilles_maitredescles\=debug,millegrilles_common_rust::v3::impls::backup_filehandling\=debug
-X25519KEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
+XKEYFILE=/home/mathieu/tas/dev/millegrilles/dev1/secrets/maitredescles.xkey.pem
 DEV=1
 </pre>
 
